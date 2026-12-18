@@ -11,3 +11,6 @@ doc-fold.workspace = true
 fluid-gloss.workspace = true
 read-wear.workspace = true
 span-anchor.workspace = true
+
+[lints]
+workspace = true

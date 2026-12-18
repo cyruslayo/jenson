@@ -10,4 +10,28 @@ core-units.workspace = true
 doc-ingest.workspace = true
 reader-pipeline.workspace = true
 vault-store.workspace = true
-rune.workspace = true
+rune = { workspace = true, features = [
+    "a11y-tree",
+    "cpu-boot",
+    "desktop-shell",
+    "direct-dx12",
+    "direct-vulkan",
+    "embedded-fonts",
+    "full-runtime",
+    "headless",
+    "json",
+    "layer-effects",
+    "metal-backend",
+    "partial-damage",
+    "png",
+    "retained-paint",
+    "text-full",
+    "text-selection",
+    "tooling",
+    "uber-shaders",
+    "virtual-list",
+    "wgsl-compiler",
+] }
+
+[lints]
+workspace = true

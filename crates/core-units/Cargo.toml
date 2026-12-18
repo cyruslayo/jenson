@@ -9,3 +9,6 @@ license.workspace = true
 
 [dev-dependencies]
 bolero.workspace = true
+
+[lints]
+workspace = true
