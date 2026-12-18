@@ -1,0 +1,13 @@
+[package]
+name = "reader-pipeline"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+core-units.workspace = true
+doc-fold.workspace = true
+fluid-gloss.workspace = true
+read-wear.workspace = true
+span-anchor.workspace = true

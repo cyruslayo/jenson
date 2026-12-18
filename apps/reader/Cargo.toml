@@ -1,0 +1,13 @@
+[package]
+name = "reader"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+core-units.workspace = true
+doc-ingest.workspace = true
+reader-pipeline.workspace = true
+vault-store.workspace = true
+rune.workspace = true

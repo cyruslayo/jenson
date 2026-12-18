@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  firewall-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            toolchain: "1.99.1"
+          - os: windows-latest
+            toolchain: "1.99.1-x86_64-pc-windows-msvc"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          components: clippy, rustfmt
+      - name: Firewall check (Linux)
+        if: runner.os == 'Linux'
+        run: bash scripts/check-firewall.sh
+      - name: Firewall check (Windows)
+        if: runner.os == 'Windows'
+        run: pwsh -File scripts/check-firewall.ps1
+      - name: Check workspace (Linux)
+        if: runner.os == 'Linux'
+        run: cargo check --workspace
+      - name: Check workspace (Windows)
+        if: runner.os == 'Windows'
+        run: cargo +1.99.1-x86_64-pc-windows-msvc check --workspace
+      - name: Test workspace (Linux)
+        if: runner.os == 'Linux'
+        run: cargo test --workspace
+      - name: Test workspace (Windows)
+        if: runner.os == 'Windows'
+        run: cargo +1.99.1-x86_64-pc-windows-msvc test --workspace
+
+  kani:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.1"
+      - name: Install Kani
+        run: |
+          cargo install --locked kani-verifier
+          cargo kani setup
+      - name: Run Kani proofs
+        run: cargo kani --workspace --exclude reader --exclude doc-ingest --exclude vault-store
+
+  bolero-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.1"
+      - name: Run Bolero property suites
+        run: cargo test --workspace --exclude reader
+
+  rune-headless:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.1-x86_64-pc-windows-msvc"
+      - name: Run Rune headless M0 smoke
+        run: |
+          New-Item -ItemType Directory -Force -Path verification/out | Out-Null
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --snap verification/out/m0_smoke.png --tree verification/out/m0_smoke.json
+          if (-not (Test-Path verification/out/m0_smoke.png) -or (Get-Item verification/out/m0_smoke.png).Length -eq 0) {
+            throw "Missing or empty m0_smoke.png"
+          }
+          if (-not (Test-Path verification/out/m0_smoke.json) -or (Get-Item verification/out/m0_smoke.json).Length -eq 0) {
+            throw "Missing or empty m0_smoke.json"
+          }

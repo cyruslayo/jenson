@@ -1,0 +1,39 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/*",
+    "crates-io/*",
+    "apps/reader",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+
+[workspace.dependencies]
+# Verified Sans-IO core crates
+core-units = { path = "crates/core-units" }
+doc-fold = { path = "crates/doc-fold" }
+fluid-gloss = { path = "crates/fluid-gloss" }
+read-wear = { path = "crates/read-wear" }
+span-anchor = { path = "crates/span-anchor" }
+reader-pipeline = { path = "crates/reader-pipeline" }
+
+# Imperative IO crates
+doc-ingest = { path = "crates-io/doc-ingest" }
+vault-store = { path = "crates-io/vault-store" }
+
+# Pinned Rune shell (anomalyco/rune @ c0dd5bae)
+rune = { git = "https://github.com/anomalyco/rune", rev = "c0dd5bae36d5f76eb437ba91a6dd8d1763adcf47", features = ["tooling"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "c0dd5bae36d5f76eb437ba91a6dd8d1763adcf47" }
+rune-edit = { git = "https://github.com/anomalyco/rune", rev = "c0dd5bae36d5f76eb437ba91a6dd8d1763adcf47" }
+rune-knobs = { git = "https://github.com/anomalyco/rune", rev = "c0dd5bae36d5f76eb437ba91a6dd8d1763adcf47" }
+
+# Solved plumbing & verification
+bolero = "0.13"
+pulldown-cmark = "0.13"
+scraper = "0.23"
+rusqlite = { version = "0.33", features = ["bundled"] }
+blake3 = "1.8"
