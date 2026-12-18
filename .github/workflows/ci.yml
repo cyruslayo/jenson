@@ -4,6 +4,11 @@ on:
   push:
   pull_request:
 
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_PROFILE_TEST_STRIP: debuginfo
+
 jobs:
   firewall-and-test:
     strategy:
@@ -15,13 +20,24 @@ jobs:
           - os: windows-latest
             toolchain: "1.99.1-x86_64-pc-windows-msvc"
     runs-on: ${{ matrix.os }}
+    env:
+      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v4
+      - name: Install Linux Vulkan and windowing libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 libxkbcommon-dev libwayland-dev
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ matrix.toolchain }}
           components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: firewall-and-test-${{ matrix.os }}
+          cache-on-failure: true
       - name: Firewall check (Linux)
         if: runner.os == 'Linux'
         run: bash scripts/check-firewall.sh
@@ -34,9 +50,9 @@ jobs:
       - name: Check workspace (Windows)
         if: runner.os == 'Windows'
         run: cargo +1.99.1-x86_64-pc-windows-msvc check --workspace
-      - name: Test workspace (Linux)
+      - name: Test workspace (Linux, excluding reader binary)
         if: runner.os == 'Linux'
-        run: cargo test --workspace
+        run: cargo test --workspace --exclude reader
       - name: Test workspace (Windows)
         if: runner.os == 'Windows'
         run: cargo +1.99.1-x86_64-pc-windows-msvc test --workspace
@@ -49,6 +65,10 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.99.1"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: kani-linux
+          cache-on-failure: true
       - name: Install Kani
         run: |
           cargo install --locked kani-verifier
@@ -64,8 +84,12 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.99.1"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: bolero-smoke-linux
+          cache-on-failure: true
       - name: Run Bolero property suites
-        run: cargo test --workspace --exclude reader
+        run: cargo test --workspace --exclude reader --exclude doc-ingest --exclude vault-store
 
   rune-headless:
     runs-on: windows-latest
@@ -75,6 +99,10 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.99.1-x86_64-pc-windows-msvc"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rune-headless-windows
+          cache-on-failure: true
       - name: Run Rune headless M0 smoke
         run: |
           New-Item -ItemType Directory -Force -Path verification/out | Out-Null
@@ -85,3 +113,10 @@ jobs:
           if (-not (Test-Path verification/out/m0_smoke.json) -or (Get-Item verification/out/m0_smoke.json).Length -eq 0) {
             throw "Missing or empty m0_smoke.json"
           }
+      - name: Upload headless artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rune-headless-artifacts
+          path: verification/out/
+          if-no-files-found: warn
