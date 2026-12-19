@@ -103,15 +103,19 @@ jobs:
         with:
           shared-key: rune-headless-windows
           cache-on-failure: true
-      - name: Run Rune headless M0 smoke
+      - name: Run Rune headless M0 smoke and fold scenes
         run: |
           New-Item -ItemType Directory -Force -Path verification/out | Out-Null
-          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --snap verification/out/m0_smoke.png --tree verification/out/m0_smoke.json
-          if (-not (Test-Path verification/out/m0_smoke.png) -or (Get-Item verification/out/m0_smoke.png).Length -eq 0) {
-            throw "Missing or empty m0_smoke.png"
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --scene smoke --snap verification/out/m0_smoke.png --tree verification/out/m0_smoke.json --at 0.2 --size 1280x800
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --scene fold --snap verification/out/scene_fold.png --tree verification/out/scene_fold.json --at 0.2 --size 1280x800
+          foreach ($f in @("m0_smoke.png", "m0_smoke.json", "scene_fold.png", "scene_fold.json")) {
+            $p = "verification/out/$f"
+            if (-not (Test-Path $p) -or (Get-Item $p).Length -eq 0) {
+              throw "Missing or empty $p"
+            }
           }
-          if (-not (Test-Path verification/out/m0_smoke.json) -or (Get-Item verification/out/m0_smoke.json).Length -eq 0) {
-            throw "Missing or empty m0_smoke.json"
+          if (-not (Select-String -Path verification/out/scene_fold.json -Pattern "Scene Lab: Fold \(Stub\)" -Quiet)) {
+            throw "scene_fold.json missing expected fold scene header"
           }
       - name: Upload headless artifacts
         if: always()

@@ -1,0 +1,100 @@
+pub mod fold;
+pub mod gloss;
+pub mod saliency;
+pub mod smoke;
+
+use core_units::{BaseY, BlockId, SubPx};
+use rune::tok::type_;
+use rune::{Color, Cx, El, el, text};
+
+pub const SMOKE_MD: &str = include_str!("../../../../verification/fixtures/m0_smoke.md");
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SceneId {
+    #[default]
+    Smoke,
+    Fold,
+    Gloss,
+    Saliency,
+}
+
+#[derive(Clone, Debug)]
+pub struct SmokeBlock {
+    #[allow(dead_code)]
+    pub id: BlockId,
+    pub is_heading: bool,
+    pub top: BaseY,
+    pub text: &'static str,
+}
+
+pub struct ReaderState {
+    pub scene: SceneId,
+    pub blocks: Vec<SmokeBlock>,
+}
+
+impl Default for ReaderState {
+    fn default() -> Self {
+        let mut blocks = Vec::new();
+        let mut cursor_y = SubPx::from_px(32);
+        for (idx, raw) in SMOKE_MD.lines().enumerate() {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let is_heading = trimmed.starts_with('#');
+            let content = trimmed.trim_start_matches('#').trim();
+            let line_h = if is_heading {
+                SubPx::from_px(36)
+            } else {
+                SubPx::from_px(24)
+            };
+            blocks.push(SmokeBlock {
+                id: BlockId(idx as u32),
+                is_heading,
+                top: BaseY(cursor_y),
+                text: content,
+            });
+            cursor_y = cursor_y.saturating_add(line_h);
+        }
+        Self {
+            scene: SceneId::Smoke,
+            blocks,
+        }
+    }
+}
+
+pub const SCENES: &[(&str, fn(&mut ReaderState))] = &[
+    ("smoke", smoke::enter),
+    ("fold", fold::enter),
+    ("gloss", gloss::enter),
+    ("saliency", saliency::enter),
+];
+
+pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
+    match s.scene {
+        SceneId::Smoke => smoke::view(s, cx),
+        SceneId::Fold => fold::view(s, cx),
+        SceneId::Gloss => gloss::view(s, cx),
+        SceneId::Saliency => saliency::view(s, cx),
+    }
+}
+
+pub fn append_blocks(mut column: El, blocks: &[SmokeBlock], text_color: Color) -> El {
+    for (i, block) in blocks.iter().enumerate() {
+        let role = if block.is_heading { "heading" } else { "paragraph" };
+        let style = if block.is_heading {
+            type_::TITLE
+        } else {
+            type_::BODY
+        };
+        let _settled_y_px = block.top.0.to_f32_px();
+        let key = format!("block:{}", i);
+        let node = el()
+            .key(key)
+            .role(role)
+            .label(block.text)
+            .child(text(block.text).font(style).color(text_color));
+        column = column.child(node);
+    }
+    column
+}
