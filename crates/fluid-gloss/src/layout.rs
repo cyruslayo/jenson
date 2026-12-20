@@ -1,8 +1,10 @@
 use alloc::vec::Vec;
-use core_units::{BaseY, Bps, ExpandedY, GlossId, SubPx};
+use core_units::{BPS_ONE, BaseY, Bps, ExpandedY, GlossId, SubPx};
 use doc_fold::BlockSpan;
 
-use crate::types::{BaseBlockSpan, GlossConfig, GlossEntry, GradientStage, PlacementPreference, clamp_bps, nonneg};
+use crate::types::{
+    BaseBlockSpan, GlossConfig, GlossEntry, GradientStage, PlacementPreference, clamp_bps, nonneg,
+};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ResolvedPlacement {
@@ -82,6 +84,23 @@ impl LayoutSeg {
     }
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BlockMeta {
+    pub(crate) base_end: BaseY,
+    pub(crate) offset: SubPx,
+}
+
+#[inline]
+fn scaled_height(len: SubPx, bps: Bps) -> SubPx {
+    if bps.0 == 0 {
+        SubPx(0)
+    } else if bps.0 >= BPS_ONE.0 {
+        len
+    } else {
+        len.scale_bps(bps)
+    }
+}
+
 #[inline]
 fn resolve_seg(seg: LayoutSeg, y: ExpandedY) -> GlossHit {
     if y < seg.y0() {
@@ -116,8 +135,7 @@ pub struct GlossLayout {
     pub(crate) expanded_blocks: Vec<BlockSpan>,
     pub(crate) placed: Vec<PlacedGloss>,
     pub(crate) segments: Vec<LayoutSeg>,
-    pub(crate) offsets: Vec<SubPx>,
-    pub(crate) base_ends: Vec<BaseY>,
+    pub(crate) metas: Vec<BlockMeta>,
     pub(crate) total_expanded_h: SubPx,
 }
 
@@ -150,13 +168,13 @@ impl GlossLayout {
     /// Exact 1:1 translation inside every body block; offsets accumulate only from
     /// interline slots anchored before the block.
     pub fn base_to_expanded(&self, y: BaseY) -> ExpandedY {
-        let n = self.offsets.len();
+        let n = self.metas.len();
         if n == 0 {
             return ExpandedY(y.0);
         }
-        let idx = self.base_ends.partition_point(|&end| end <= y);
+        let idx = self.metas.partition_point(|meta| meta.base_end <= y);
         let idx = if idx >= n { n - 1 } else { idx };
-        let off = self.offsets[idx];
+        let off = self.metas[idx].offset;
         ExpandedY(SubPx(y.0.0.saturating_add(off.0)))
     }
 
@@ -187,23 +205,25 @@ impl GlossLayout {
         None
     }
 
-    #[cfg(any(test, kani))]
+    #[cfg(test)]
     pub(crate) fn base_to_expanded_linear(&self, y: BaseY) -> ExpandedY {
-        let n = self.offsets.len();
+        let n = self.metas.len();
         if n == 0 {
             return ExpandedY(y.0);
         }
         let mut idx = n - 1;
-        for (i, &end) in self.base_ends.iter().enumerate() {
-            if y < end {
+        for (i, meta) in self.metas.iter().enumerate() {
+            if y < meta.base_end {
                 idx = i;
                 break;
             }
         }
-        ExpandedY(SubPx(y.0.0.saturating_add(self.offsets[idx].0)))
+        ExpandedY(SubPx(
+            y.0.0.saturating_add(self.metas[idx].offset.0),
+        ))
     }
 
-    #[cfg(any(test, kani))]
+    #[cfg(test)]
     pub(crate) fn expanded_to_base_linear(&self, y: ExpandedY) -> GlossHit {
         for &seg in &self.segments {
             if seg.y1() > y {
@@ -225,8 +245,7 @@ pub(crate) fn build_layout(
             expanded_blocks: Vec::new(),
             placed: Vec::new(),
             segments: Vec::new(),
-            offsets: Vec::new(),
-            base_ends: Vec::new(),
+            metas: Vec::new(),
             total_expanded_h: SubPx(0),
         };
     }
@@ -239,43 +258,20 @@ pub(crate) fn build_layout(
     let mut expanded_blocks = Vec::with_capacity(n);
     let mut placed = Vec::with_capacity(entries.len());
     let mut segments = Vec::with_capacity(n + entries.len());
-    let mut offsets = Vec::with_capacity(n);
-    let mut base_ends = Vec::with_capacity(n);
-
-    // Canonical deterministic order: (anchor_block, gloss_id, depth).
-    let mut ordered: Vec<GlossEntry> = Vec::with_capacity(entries.len());
-    for entry in entries {
-        if entry.anchor_block >= n {
-            continue;
-        }
-        ordered.push(*entry);
-        let mut pos = ordered.len() - 1;
-        while pos > 0 {
-            let cur = ordered[pos];
-            let prev = ordered[pos - 1];
-            let cur_key = (cur.anchor_block, cur.id.0, cur.depth);
-            let prev_key = (prev.anchor_block, prev.id.0, prev.depth);
-            if cur_key < prev_key {
-                ordered[pos - 1] = cur;
-                ordered[pos] = prev;
-                pos -= 1;
-            } else {
-                break;
-            }
-        }
-    }
+    let mut metas = Vec::with_capacity(n);
 
     let mut running_offset = SubPx(0);
     let mut margin_cursor: Option<ExpandedY> = None;
     let mut total_end = SubPx(0);
-    let mut entry_pos = 0usize;
 
     for (k, block) in blocks.iter().enumerate() {
         let block_h = nonneg(block.height);
         let base_y0 = block.y0;
         let base_end = BaseY(SubPx(base_y0.0.0.saturating_add(block_h.0)));
-        base_ends.push(base_end);
-        offsets.push(running_offset);
+        metas.push(BlockMeta {
+            base_end,
+            offset: running_offset,
+        });
         let expanded_y0 = ExpandedY(SubPx(base_y0.0.0.saturating_add(running_offset.0)));
         expanded_blocks.push(BlockSpan::new(block.id, expanded_y0, block.height));
         if block_h.0 > 0 {
@@ -289,14 +285,36 @@ pub(crate) fn build_layout(
         let block_bottom = ExpandedY(SubPx(expanded_y0.0.0.saturating_add(block_h.0)));
         let mut slot_y = block_bottom;
 
-        while entry_pos < ordered.len() && ordered[entry_pos].anchor_block == k {
-            let e = ordered[entry_pos];
-            entry_pos += 1;
+        // Deterministic (gloss_id, depth) order for all glosses anchored at block k.
+        let mut cursor_key: Option<(u32, u8)> = None;
+        loop {
+            let mut next_idx: Option<usize> = None;
+            let mut next_key = (u32::MAX, u8::MAX);
+            for (i, entry) in entries.iter().enumerate() {
+                if entry.anchor_block != k {
+                    continue;
+                }
+                let key = (entry.id.0, entry.depth);
+                if let Some(prev) = cursor_key
+                    && key <= prev
+                {
+                    continue;
+                }
+                if next_idx.is_none() || key < next_key {
+                    next_idx = Some(i);
+                    next_key = key;
+                }
+            }
+            let Some(idx) = next_idx else {
+                break;
+            };
+            cursor_key = Some(next_key);
+            let e = entries[idx];
             let bps = clamp_bps(e.current_bps);
             let content = nonneg(e.content_height);
 
             if e.preference == PlacementPreference::ForceOverlay {
-                let height = content.scale_bps(bps);
+                let height = scaled_height(content, bps);
                 placed.push(PlacedGloss {
                     id: e.id,
                     anchor_block: k,
@@ -318,7 +336,7 @@ pub(crate) fn build_layout(
             );
             let mut placed_margin = false;
             if wants_margin && margin_enabled && e.depth == 0 {
-                let height = content.scale_bps(bps);
+                let height = scaled_height(content, bps);
                 let ideal = expanded_y0;
                 let slot = match margin_cursor {
                     Some(cursor) if cursor > ideal => cursor,
@@ -347,7 +365,7 @@ pub(crate) fn build_layout(
 
             if !placed_margin {
                 let padded = SubPx(content.0.saturating_add(pad.0));
-                let height = padded.scale_bps(bps);
+                let height = scaled_height(padded, bps);
                 let y0 = slot_y;
                 if height.0 > 0 {
                     segments.push(LayoutSeg::Interline {
@@ -379,8 +397,7 @@ pub(crate) fn build_layout(
         expanded_blocks,
         placed,
         segments,
-        offsets,
-        base_ends,
+        metas,
         total_expanded_h: total_end,
     }
 }
