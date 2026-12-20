@@ -23,6 +23,8 @@
 - **Linux CI (`.github/workflows/ci.yml`):**
   - `firewall-and-test`: Ubuntu (`mesa-vulkan-drivers`, `libvulkan1`, `libxkbcommon-dev`, `libwayland-dev`, `--exclude reader` on `cargo test`) + Windows.
   - `kani`: per-harness `timeout 60 cargo kani -p <crate> --harness <name>` across `core-units` and `doc-fold` (`kani` is **not** installed locally on Windows).
+  - **CBMC `Vec` playbook:** in Tier 1 production code verified by Kani, prefer in-place compaction (`copy_within`/index shift + `truncate`) over `Vec::drain`/`Vec::retain`.
+  - In Kani harnesses over `Vec`, pre-allocate exact capacity (`with_capacity(N)`), use minimal `#[kani::unwind(...)]`, and verify post-conditions via loop-free `match slice` checks.
   - `bolero-smoke`: `cargo test --workspace --exclude reader --exclude doc-ingest --exclude vault-store`.
   - **Kani vs. `bolero` split:** Kani proves bounds, overflow freedom, canonical-structure, and exact bijection invariants (avoiding double-call symbolic division harnesses); `bolero` covers relational monotonicity, differential oracles, and full `i64`/`i128` domain equivalence.
   - `rune-headless`: Windows `--snap`/`--tree` for `--scene smoke` and `--scene fold`, uploading `verification/out/` artifacts.
