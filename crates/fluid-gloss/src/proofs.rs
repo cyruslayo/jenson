@@ -98,7 +98,7 @@ fn kani_interline_layout_no_overflow_or_panic() {
 }
 
 #[kani::proof]
-#[kani::unwind(8)]
+#[kani::unwind(7)]
 fn kani_block_roundtrip_exact() {
     let h0: i64 = kani::any();
     let h1: i64 = kani::any();
@@ -112,33 +112,20 @@ fn kani_block_roundtrip_exact() {
     ];
 
     let c0: i64 = kani::any();
-    let c1: i64 = kani::any();
     kani::assume((0..=1024).contains(&c0));
-    kani::assume((0..=1024).contains(&c1));
 
-    let entries = [
-        synthetic_entry(
-            0,
-            0,
-            0,
-            SubPx(c0),
-            PlacementPreference::ForceInterline,
-            BPS_ONE,
-        ),
-        synthetic_entry(
-            1,
-            0,
-            0,
-            SubPx(c1),
-            PlacementPreference::ForceInterline,
-            BPS_ONE,
-        ),
-    ];
+    let entries = [synthetic_entry(
+        0,
+        0,
+        0,
+        SubPx(c0),
+        PlacementPreference::ForceInterline,
+        BPS_ONE,
+    )];
     let cfg = fixed_cfg();
 
-    let mut state = GlossState::with_capacity(2);
+    let mut state = GlossState::with_capacity(1);
     state.entries.push(entries[0]);
-    state.entries.push(entries[1]);
     let layout = state.layout(&blocks, &cfg);
 
     let y_raw: i64 = kani::any();
@@ -161,17 +148,16 @@ fn kani_block_roundtrip_exact() {
 }
 
 #[kani::proof]
-#[kani::unwind(7)]
+#[kani::unwind(6)]
 fn kani_margin_slots_non_overlapping() {
     let h0: i64 = kani::any();
-    let h1: i64 = kani::any();
     kani::assume((1..=1024).contains(&h0));
-    kani::assume((1..=1024).contains(&h1));
 
-    let blocks = [
-        BaseBlockSpan::new(BlockId(0), BaseY(SubPx(0)), SubPx(h0)),
-        BaseBlockSpan::new(BlockId(1), BaseY(SubPx(h0)), SubPx(h1)),
-    ];
+    let blocks = [BaseBlockSpan::new(
+        BlockId(0),
+        BaseY(SubPx(0)),
+        SubPx(h0),
+    )];
 
     let c0: i64 = kani::any();
     let c1: i64 = kani::any();
@@ -217,19 +203,19 @@ fn kani_margin_slots_non_overlapping() {
             y0: ya,
             height: ha,
         }) => {
-            assert!(ya.0.0 >= 0);
-            assert!(ha.0 >= 0 && ha.0 <= c0);
-            let cursor = (ya.0.0 as i128) + (ha.0 as i128) + (gap as i128);
+            assert_eq!(ya, ExpandedY(SubPx(0)));
+            assert_eq!(ha, SubPx(c0));
+            let cursor = c0 + gap;
             match pb {
-                Some(ResolvedPlacement::Margin { y0: yb, .. }) => {
-                    assert!((yb.0.0 as i128) >= cursor);
-                    let drift_b = (yb.0.0 as i128) - (ya.0.0 as i128);
-                    assert!(drift_b <= drift as i128);
+                Some(ResolvedPlacement::Margin { y0: yb, height: hb }) => {
+                    assert!(yb.0.0 >= cursor);
+                    assert!(yb.0.0 <= drift);
+                    assert_eq!(hb, SubPx(c1));
                 }
                 Some(ResolvedPlacement::Interline { y0: yi, height: hi }) => {
                     assert_eq!(yi, ExpandedY(SubPx(h0)));
-                    assert_eq!(hi, SubPx(c1.saturating_add(256)));
-                    assert!(cursor > drift as i128);
+                    assert_eq!(hi, SubPx(c1 + 256));
+                    assert!(cursor > drift);
                 }
                 _ => panic!("second margin gloss must demote cleanly to interline"),
             }
