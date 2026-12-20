@@ -7,6 +7,10 @@ license.workspace = true
 
 [dependencies]
 core-units.workspace = true
+doc-fold.workspace = true
+
+[dev-dependencies]
+bolero.workspace = true
 
 [lints]
 workspace = true
