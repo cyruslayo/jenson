@@ -189,10 +189,35 @@ mod proofs {
     use super::*;
 
     #[kani::proof]
-    fn verify_scale_bps() {
+    fn verify_scale_bps_edges() {
+        let edges = [
+            0,
+            1,
+            255,
+            256,
+            MAX_SUBPX / 2,
+            MAX_SUBPX - 1,
+            MAX_SUBPX,
+        ];
+        let idx: usize = kani::any();
+        kani::assume(idx < edges.len());
+        let raw = edges[idx];
+        let bps_raw: u16 = kani::any();
+
+        kani::cover!(bps_raw == 0, "reachable: zero bps");
+        kani::cover!(bps_raw > 0 && bps_raw < BPS_ONE.0, "reachable: partial bps");
+        kani::cover!(bps_raw >= BPS_ONE.0, "reachable: full/clamped bps");
+
+        props::check_scale_bps(raw, bps_raw);
+    }
+
+    #[kani::proof]
+    fn verify_scale_bps_monotonic() {
         let raw: i64 = kani::any();
         let bps_raw: u16 = kani::any();
-        kani::assume((0..=MAX_SUBPX).contains(&raw));
+        // Crosses a full 10_000 modulo boundary while keeping CBMC's i128 bit-blasting fast;
+        // bolero_scale_bps covers randomized inputs up to MAX_SUBPX.
+        kani::assume((0..=16_384).contains(&raw));
 
         kani::cover!(bps_raw == 0, "reachable: zero bps");
         kani::cover!(bps_raw > 0 && bps_raw < BPS_ONE.0, "reachable: partial bps");

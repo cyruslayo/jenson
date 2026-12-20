@@ -74,8 +74,10 @@ jobs:
         run: |
           cargo install --locked kani-verifier
           cargo kani setup
-      - name: Run Kani proofs
-        run: cargo kani --workspace --exclude reader --exclude doc-ingest --exclude vault-store
+      - name: Run Kani proofs (core-units)
+        run: timeout 300 cargo kani -p core-units
+      - name: Run Kani proofs (doc-fold)
+        run: timeout 300 cargo kani -p doc-fold
 
   bolero-smoke:
     runs-on: ubuntu-latest
