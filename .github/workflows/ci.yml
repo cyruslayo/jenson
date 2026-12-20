@@ -74,11 +74,47 @@ jobs:
         run: |
           cargo install --locked kani-verifier
           cargo kani setup
-      - name: Run Kani proofs (core-units)
-        run: timeout 300 cargo kani -p core-units
-      - name: Run Kani proofs (doc-fold)
-        if: ${{ !cancelled() }}
-        run: timeout 300 cargo kani -p doc-fold
+      - name: Run Kani proofs (per-harness)
+        shell: bash
+        run: |
+          set -u
+          failed=0
+          summary=()
+          run_one() {
+            local pkg="$1"
+            local harness="$2"
+            local start end elapsed rc status
+            start=$(date +%s)
+            echo "::group::kani $pkg::$harness"
+            timeout 60 cargo kani -p "$pkg" --harness "$harness"
+            rc=$?
+            echo "::endgroup::"
+            end=$(date +%s)
+            elapsed=$((end - start))
+            if [ "$rc" -eq 0 ]; then
+              status="PASS"
+            elif [ "$rc" -eq 124 ]; then
+              status="TIMEOUT"
+              failed=1
+            else
+              status="FAIL(exit=$rc)"
+              failed=1
+            fi
+            summary+=("$pkg::$harness | $status | ${elapsed}s")
+          }
+          run_one core-units verify_saturating_ops
+          run_one core-units verify_from_px
+          run_one core-units verify_scale_bps_edges
+          run_one core-units verify_scale_bps_monotonic
+          run_one doc-fold kani_fold_height_no_overflow_or_panic
+          run_one doc-fold kani_canonical_merge_sound
+          run_one doc-fold kani_focus_roundtrip_exact
+          run_one doc-fold kani_monotonic_projection
+          echo "=== KANI HARNESS SUMMARY ==="
+          for line in "${summary[@]}"; do
+            echo "$line"
+          done
+          exit "$failed"
 
   bolero-smoke:
     runs-on: ubuntu-latest

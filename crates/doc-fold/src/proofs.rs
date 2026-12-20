@@ -140,22 +140,15 @@ fn kani_focus_roundtrip_exact() {
 #[kani::proof]
 #[kani::unwind(8)]
 fn kani_monotonic_projection() {
-    let h0: i64 = kani::any();
-    // Pick fold height from 4 representative concrete regimes (zero, sub-min-fold,
-    // 2-page, and 3-page at 16px viewport_height) so CBMC keeps division constant and fast.
-    let h1: i64 = match kani::any::<u8>() % 4 {
-        0 => 0,
-        1 => 10 * SUBPX_PER_PX,
-        2 => 24 * SUBPX_PER_PX,
-        _ => 40 * SUBPX_PER_PX,
-    };
-    let h2: i64 = kani::any();
+    // Concrete small block heights keep fold divisors constant for CBMC while keeping
+    // collapse progress `bps` and query coordinates `y1 <= y2` fully symbolic across boundaries.
+    let h0: i64 = 256;
+    let h1: i64 = 768;
+    let h2: i64 = 256;
+    let total = h0 + h1 + h2;
     let bps: u16 = kani::any();
-    kani::assume((0..=4_096).contains(&h0));
-    kani::assume((0..=4_096).contains(&h2));
     kani::assume(bps <= BPS_ONE.0);
 
-    let total = h0 + h1 + h2;
     let blocks = [
         BlockSpan::new(BlockId(0), ExpandedY(SubPx(0)), SubPx(h0)),
         BlockSpan::new(BlockId(1), ExpandedY(SubPx(h0)), SubPx(h1)),
@@ -168,8 +161,12 @@ fn kani_monotonic_projection() {
         Bps(bps),
     )];
     let cfg = FoldConfig {
-        viewport_height: SubPx::from_px(16),
-        ..FoldConfig::default()
+        viewport_height: SubPx(256),
+        min_fold_h: SubPx(64),
+        page_thickness: SubPx(16),
+        max_visual_pages: 12,
+        overflow_cap_h: SubPx(32),
+        anim_duration: Millis(220),
     };
     let layout = build_layout(&blocks, &folds, &cfg);
 

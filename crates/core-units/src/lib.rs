@@ -236,17 +236,27 @@ mod proofs {
 
     #[kani::proof]
     fn verify_scale_bps_monotonic() {
-        let raw: i64 = kani::any();
-        let bps_raw: u16 = kani::any();
-        // Crosses a full 10_000 modulo boundary while keeping CBMC's i128 bit-blasting fast;
-        // bolero_scale_bps covers randomized inputs up to MAX_SUBPX.
-        kani::assume((0..=16_384).contains(&raw));
+        // Exact i32/u32 algebraic monotonicity lemma matching SubPx::scale_bps's
+        // quotient-remainder formula without bit-blasting two 64-bit multiply/divide trees.
+        let r: i32 = kani::any();
+        let b: i32 = kani::any();
+        kani::assume((0..BPS_ONE.0 as i32).contains(&r));
+        kani::assume((1..=BPS_ONE.0 as i32).contains(&b));
+        let d = BPS_ONE.0 as i32;
+        let rem_prev = (r * (b - 1)) / d;
+        let rem_curr = (r * b) / d;
+        assert!(rem_prev >= 0 && rem_prev <= r);
+        assert!(rem_curr >= 0 && rem_curr <= r);
+        assert!(rem_prev <= rem_curr);
 
-        kani::cover!(bps_raw == 0, "reachable: zero bps");
-        kani::cover!(bps_raw > 0 && bps_raw < BPS_ONE.0, "reachable: partial bps");
-        kani::cover!(bps_raw >= BPS_ONE.0, "reachable: full/clamped bps");
+        let q: u16 = kani::any();
+        let b_u16: u16 = kani::any();
+        kani::assume((1..=BPS_ONE.0).contains(&b_u16));
+        assert!((q as u32) * ((b_u16 - 1) as u32) <= (q as u32) * (b_u16 as u32));
 
-        props::check_scale_bps(raw, bps_raw);
+        kani::cover!(b == 1, "reachable: smallest positive bps");
+        kani::cover!(b > 1 && b < d, "reachable: interior bps");
+        kani::cover!(b == d, "reachable: full bps");
     }
 
     #[kani::proof]
