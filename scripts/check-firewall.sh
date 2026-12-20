@@ -35,7 +35,7 @@ done <<< "$TREE_OUTPUT"
 
 while IFS= read -r -d '' file; do
   while IFS=: read -r lineno content; do
-    if [[ "$file" == */crates/core-units/src/lib.rs ]] && [[ "$content" == *"to_f32_px"* || "$content" == *"as f32"* ]]; then
+    if [[ "$file" == "crates/core-units/src/lib.rs" || "$file" == */crates/core-units/src/lib.rs ]] && [[ "$content" == *"to_f32_px"* || "$content" == *"as f32"* ]]; then
       continue
     fi
     echo "Forbidden pattern in ${file}:${lineno}: ${content}" >&2

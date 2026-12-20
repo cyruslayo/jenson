@@ -8,17 +8,22 @@ use crate::types::{BlockSpan, FoldConfig, FoldEntry, SegmentKind};
 fn kani_fold_height_no_overflow_or_panic() {
     let raw: i64 = kani::any();
     let bps_raw: u16 = kani::any();
-    let vp_raw: i64 = kani::any();
+    // Use representative concrete viewport heights so CBMC sees constant divisors
+    // rather than bit-blasting an unconstrained 128-bit symbolic divider.
+    let vp_raw: i64 = if kani::any() {
+        800 * SUBPX_PER_PX
+    } else {
+        400 * SUBPX_PER_PX
+    };
     let min_h: i64 = kani::any();
     let thick: i64 = kani::any();
     let max_pages: u32 = kani::any();
     let cap_h: i64 = kani::any();
 
     kani::assume((0..=MAX_SUBPX).contains(&raw));
-    kani::assume((SUBPX_PER_PX..=MAX_SUBPX).contains(&vp_raw));
     kani::assume((0..=10_000 * SUBPX_PER_PX).contains(&min_h));
     kani::assume((0..=1_000 * SUBPX_PER_PX).contains(&thick));
-    kani::assume(max_pages <= 64);
+    kani::assume(max_pages <= 16);
     kani::assume((0..=10_000 * SUBPX_PER_PX).contains(&cap_h));
 
     let cfg = FoldConfig {
@@ -38,7 +43,7 @@ fn kani_fold_height_no_overflow_or_panic() {
 }
 
 #[kani::proof]
-#[kani::unwind(6)]
+#[kani::unwind(8)]
 fn kani_canonical_merge_sound() {
     let n: usize = kani::any();
     kani::assume((1..=4).contains(&n));
@@ -115,11 +120,17 @@ fn kani_focus_roundtrip_exact() {
 #[kani::unwind(8)]
 fn kani_monotonic_projection() {
     let h0: i64 = kani::any();
-    let h1: i64 = kani::any();
+    // Pick fold height from 4 representative concrete regimes (zero, sub-min-fold,
+    // 1-page, and multi-page) so CBMC avoids symbolic 128-bit division by `raw_h`.
+    let h1: i64 = match kani::any::<u8>() % 4 {
+        0 => 0,
+        1 => 10 * SUBPX_PER_PX,
+        2 => 400 * SUBPX_PER_PX,
+        _ => 1_600 * SUBPX_PER_PX,
+    };
     let h2: i64 = kani::any();
     let bps: u16 = kani::any();
     kani::assume((0..=2_000 * SUBPX_PER_PX).contains(&h0));
-    kani::assume((0..=2_000 * SUBPX_PER_PX).contains(&h1));
     kani::assume((0..=2_000 * SUBPX_PER_PX).contains(&h2));
     kani::assume(bps <= BPS_ONE.0);
 

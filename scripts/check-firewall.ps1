@@ -18,15 +18,15 @@ try {
         $TreeArgs += @('-p', $c)
     }
 
-    $TreeOutput = & cargo @TreeArgs 2>&1
+    $TreeOutput = & cargo @TreeArgs
     if ($LASTEXITCODE -ne 0) {
-        Write-Error "cargo tree failed:`n$($TreeOutput -join "`n")"
+        Write-Error "cargo tree failed (exit $LASTEXITCODE)"
         exit 1
     }
 
     $Violations = @()
     foreach ($line in $TreeOutput) {
-        $trimmed = $line.Trim()
+        $trimmed = $line.ToString().Trim()
         if ([string]::IsNullOrWhiteSpace($trimmed)) { continue }
         # Skip workspace header lines or blank separators; extract crate name token
         $pkgName = ($trimmed -split '\s+')[0]
