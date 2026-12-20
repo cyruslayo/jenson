@@ -38,6 +38,7 @@ fn kani_fold_height_no_overflow_or_panic() {
 }
 
 #[kani::proof]
+#[kani::unwind(6)]
 fn kani_canonical_merge_sound() {
     let n: usize = kani::any();
     kani::assume((1..=4).contains(&n));
@@ -68,6 +69,7 @@ fn kani_canonical_merge_sound() {
 }
 
 #[kani::proof]
+#[kani::unwind(8)]
 fn kani_focus_roundtrip_exact() {
     let h0: i64 = kani::any();
     let h1: i64 = kani::any();
@@ -110,6 +112,7 @@ fn kani_focus_roundtrip_exact() {
 }
 
 #[kani::proof]
+#[kani::unwind(8)]
 fn kani_monotonic_projection() {
     let h0: i64 = kani::any();
     let h1: i64 = kani::any();
