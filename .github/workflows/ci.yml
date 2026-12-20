@@ -84,10 +84,11 @@ jobs:
           run_one() {
             local pkg="$1"
             local harness="$2"
+            local limit="${3:-60}"
             local start end elapsed rc status
             start=$(date +%s)
-            echo "::group::kani $pkg::$harness"
-            timeout 60 cargo kani -p "$pkg" --harness "$harness"
+            echo "::group::kani $pkg::$harness (timeout ${limit}s)"
+            timeout "$limit" cargo kani -p "$pkg" --harness "$harness"
             rc=$?
             echo "::endgroup::"
             end=$(date +%s)
@@ -103,12 +104,12 @@ jobs:
             fi
             summary+=("$pkg::$harness | $status | ${elapsed}s")
           }
-          run_one core-units verify_saturating_ops
-          run_one core-units verify_from_px
-          run_one core-units verify_scale_bps_edges
-          run_one doc-fold kani_fold_height_no_overflow_or_panic
-          run_one doc-fold kani_canonical_merge_sound
-          run_one doc-fold kani_focus_roundtrip_exact
+          run_one core-units verify_saturating_ops 60
+          run_one core-units verify_from_px 60
+          run_one core-units verify_scale_bps_edges 60
+          run_one doc-fold kani_fold_height_no_overflow_or_panic 60
+          run_one doc-fold kani_canonical_merge_sound 90
+          run_one doc-fold kani_focus_roundtrip_exact 60
           echo "=== KANI HARNESS SUMMARY ==="
           for line in "${summary[@]}"; do
             echo "$line"

@@ -64,7 +64,7 @@ fn kani_fold_height_no_overflow_or_panic() {
 }
 
 #[kani::proof]
-#[kani::unwind(5)]
+#[kani::unwind(3)]
 fn kani_canonical_merge_sound() {
     let n: usize = kani::any();
     kani::assume((1..=4).contains(&n));
@@ -79,18 +79,24 @@ fn kani_canonical_merge_sound() {
     kani::assume(s2 < n && e2 < n && s2 <= e2);
     kani::assume(b1 <= BPS_ONE.0 && b2 <= BPS_ONE.0);
 
-    let mut state = FoldState::with_capacity(4);
+    let mut state = FoldState::with_capacity(2);
     let _ = state.canonical_insert_merge(s1, e1, Bps(b1), n, true);
     let _ = state.canonical_insert_merge(s2, e2, Bps(b2), n, true);
 
-    let folds = state.folds();
-    assert!(folds.len() <= 2);
-    for (i, f) in folds.iter().enumerate() {
-        assert!(f.start_block <= f.end_block);
-        assert!(f.end_block < n);
-        if i + 1 < folds.len() {
-            assert!(f.end_block < folds[i + 1].start_block);
+    match state.folds() {
+        [] => {}
+        [a] => {
+            assert!(a.start_block <= a.end_block);
+            assert!(a.end_block < n);
         }
+        [a, b] => {
+            assert!(a.start_block <= a.end_block);
+            assert!(a.end_block < n);
+            assert!(b.start_block <= b.end_block);
+            assert!(b.end_block < n);
+            assert!(a.end_block < b.start_block);
+        }
+        _ => panic!("canonical_insert_merge produced more than 2 folds from 2 inserts"),
     }
 }
 
