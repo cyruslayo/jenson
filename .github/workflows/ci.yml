@@ -110,6 +110,10 @@ jobs:
           run_one doc-fold kani_fold_height_no_overflow_or_panic 60
           run_one doc-fold kani_canonical_merge_sound 90
           run_one doc-fold kani_focus_roundtrip_exact 60
+          run_one fluid-gloss kani_interline_layout_no_overflow_or_panic 60
+          run_one fluid-gloss kani_block_roundtrip_exact 60
+          run_one fluid-gloss kani_margin_slots_non_overlapping 60
+          run_one fluid-gloss kani_unravel_depth_and_prune_sound 60
           echo "=== KANI HARNESS SUMMARY ==="
           for line in "${summary[@]}"; do
             echo "$line"
@@ -143,12 +147,27 @@ jobs:
         with:
           shared-key: rune-headless-windows
           cache-on-failure: true
-      - name: Run Rune headless M0 smoke and fold scenes
+      - name: Run Rune headless smoke, fold, and gloss scenes
+        shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path verification/out | Out-Null
           cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --scene smoke --snap verification/out/m0_smoke.png --tree verification/out/m0_smoke.json --at 0.2 --size 1280x800
           cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --scene fold --snap verification/out/scene_fold.png --tree verification/out/scene_fold.json --at 0.2 --size 1280x800
-          foreach ($f in @("m0_smoke.png", "m0_smoke.json", "scene_fold.png", "scene_fold.json")) {
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --scene gloss --snap verification/out/gloss_01_quiet.png --tree verification/out/gloss_01_quiet.tree.json --at 0.0 --size 1280x800
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --scene gloss --script verification/fixtures/gloss_02_margin.script.json --snap verification/out/gloss_02_margin.png --tree verification/out/gloss_02_margin.tree.json --at 0.6 --size 1280x800
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --scene gloss --script verification/fixtures/gloss_03_interline.script.json --snap verification/out/gloss_03_interline.png --tree verification/out/gloss_03_interline.tree.json --at 0.6 --size 760x800
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --scene gloss --script verification/fixtures/gloss_04_unravel.script.json --snap verification/out/gloss_04_unravel.png --tree verification/out/gloss_04_unravel.tree.json --at 0.6 --size 1280x800
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --scene gloss --script verification/fixtures/gloss_05_anim.script.json --strip verification/out/gloss_05_anim.png --frames 6 --fps 30 --size 1280x800
+
+          $expected = @(
+            "m0_smoke.png", "m0_smoke.json", "scene_fold.png", "scene_fold.json",
+            "gloss_01_quiet.png", "gloss_01_quiet.tree.json",
+            "gloss_02_margin.png", "gloss_02_margin.tree.json",
+            "gloss_03_interline.png", "gloss_03_interline.tree.json",
+            "gloss_04_unravel.png", "gloss_04_unravel.tree.json",
+            "gloss_05_anim.png"
+          )
+          foreach ($f in $expected) {
             $p = "verification/out/$f"
             if (-not (Test-Path $p) -or (Get-Item $p).Length -eq 0) {
               throw "Missing or empty $p"
@@ -157,6 +176,62 @@ jobs:
           if (-not (Select-String -Path verification/out/scene_fold.json -Pattern "fold:block:0" -Quiet)) {
             throw "scene_fold.json missing expected fold:block:0 element"
           }
+
+          function Read-Tree([string]$Path) {
+            return Get-Content -Path $Path -Raw | ConvertFrom-Json
+          }
+          function Find-Rect($Tree, [string]$Key) {
+            $el = $Tree.elements | Where-Object { $_.key -eq $Key } | Select-Object -First 1
+            if ($null -eq $el) { throw "missing element $Key" }
+            return $el.rect
+          }
+          function Has-Key($Tree, [string]$Key) {
+            return (@($Tree.elements | Where-Object { $_.key -eq $Key }).Count -gt 0)
+          }
+          function Has-Key-Prefix($Tree, [string]$Prefix) {
+            return (@($Tree.elements | Where-Object { $_.key -and $_.key.StartsWith($Prefix) }).Count -gt 0)
+          }
+
+          $quiet = Read-Tree "verification/out/gloss_01_quiet.tree.json"
+          if (Has-Key-Prefix $quiet "gloss:margin:") { throw "quiet baseline must have no margin cards" }
+          if (Has-Key-Prefix $quiet "gloss:interline:") { throw "quiet baseline must have no interline cards" }
+          foreach ($k in @("gloss:block:0", "gloss:block:14", "gloss:cue:theta_sec1", "gloss:cue:abstract_cite_2")) {
+            $null = Find-Rect $quiet $k
+          }
+
+          $margin = Read-Tree "verification/out/gloss_02_margin.tree.json"
+          $m10 = Find-Rect $margin "gloss:margin:10"
+          $m11 = Find-Rect $margin "gloss:margin:11"
+          if (($m10[1] + $m10[3] + 12.0) -gt ($m11[1] + 0.05)) { throw "margin cards violate margin_gap or overlap" }
+          if ([Math]::Abs($m10[2] - 280.0) -gt 0.05 -or [Math]::Abs($m11[2] - 280.0) -gt 0.05) { throw "margin card width mismatch" }
+          for ($k = 0; $k -le 14; $k++) {
+            $qb = Find-Rect $quiet "gloss:block:$k"
+            $mb = Find-Rect $margin "gloss:block:$k"
+            if ([Math]::Abs($qb[1] - $mb[1]) -gt 0.01) { throw "margin placement shifted body block $k" }
+          }
+
+          $inter = Read-Tree "verification/out/gloss_03_interline.tree.json"
+          if (Has-Key-Prefix $inter "gloss:margin:") { throw "narrow viewport must not produce margin cards" }
+          $b3i = Find-Rect $inter "gloss:block:3"
+          $b4i = Find-Rect $inter "gloss:block:4"
+          $b4q = Find-Rect $quiet "gloss:block:4"
+          $card = Find-Rect $inter "gloss:interline:10"
+          if ([Math]::Abs($card[1] - ($b3i[1] + $b3i[3])) -gt 0.05) { throw "interline card is not seated immediately after anchor block" }
+          if ([Math]::Abs($card[3] - 108.0) -gt 0.05) { throw "interline card height must equal 100px content + 8px pad" }
+          if ([Math]::Abs($b4i[1] - ($b4q[1] + 108.0)) -gt 0.05) { throw "interline fallback must shift following blocks by exactly 108px" }
+
+          $unravel = Read-Tree "verification/out/gloss_04_unravel.tree.json"
+          $c20 = Find-Rect $unravel "gloss:interline:20"
+          $c21 = Find-Rect $unravel "gloss:interline:21"
+          $c22 = Find-Rect $unravel "gloss:interline:22"
+          if (($c20[1] + $c20[3]) -gt ($c21[1] + 0.05) -or ($c21[1] + $c21[3]) -gt ($c22[1] + 0.05)) {
+            throw "nested unravel cards overlap"
+          }
+          $b2u = Find-Rect $unravel "gloss:block:2"
+          $b2q = Find-Rect $quiet "gloss:block:2"
+          if ([Math]::Abs($b2u[1] - ($b2q[1] + 252.0)) -gt 0.05) { throw "2nd-degree unravel stack must shift body by 68+80+104=252px" }
+          if (-not (Has-Key $unravel "gloss:depth-cap")) { throw "depth-3 cap badge missing from unravel capture" }
+          if (-not (Has-Key $unravel "gloss:depth-note:22")) { throw "depth-3 disabled note missing from 2nd-degree card" }
       - name: Upload headless artifacts
         if: always()
         uses: actions/upload-artifact@v4

@@ -382,6 +382,7 @@ dependencies = [
  "core-units",
  "doc-fold",
  "doc-ingest",
+ "fluid-gloss",
  "reader-pipeline",
  "rune",
  "vault-store",

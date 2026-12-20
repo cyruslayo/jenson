@@ -31,6 +31,7 @@ pub struct ReaderState {
     pub scene: SceneId,
     pub blocks: Vec<SmokeBlock>,
     pub fold_lab: fold::FoldLabState,
+    pub gloss_lab: gloss::GlossLabState,
 }
 
 impl Default for ReaderState {
@@ -61,6 +62,7 @@ impl Default for ReaderState {
             scene: SceneId::Smoke,
             blocks,
             fold_lab: fold::FoldLabState::default(),
+            gloss_lab: gloss::GlossLabState::default(),
         }
     }
 }
@@ -75,6 +77,7 @@ pub const SCENES: &[(&str, fn(&mut ReaderState))] = &[
 pub fn poll(s: &mut ReaderState, t_sec: f64, tx: &mut Tx) -> bool {
     match s.scene {
         SceneId::Fold => fold::poll(s, t_sec, tx),
+        SceneId::Gloss => gloss::poll(s, t_sec, tx),
         _ => false,
     }
 }
@@ -82,6 +85,7 @@ pub fn poll(s: &mut ReaderState, t_sec: f64, tx: &mut Tx) -> bool {
 pub fn on_key(s: &mut ReaderState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     match s.scene {
         SceneId::Fold => fold::on_key(s, ev, tx),
+        SceneId::Gloss => gloss::on_key(s, ev, tx),
         _ => false,
     }
 }

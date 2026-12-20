@@ -63,6 +63,24 @@ mod tests {
     }
 
     #[test]
+    fn gloss_scene_mounts_blocks_without_open_glosses() {
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut state = scenes::ReaderState::default();
+        scenes::gloss::enter(&mut state);
+        let mut rt = Runtime::new(state, scenes::view, (1280.0, 800.0), env);
+        rt.frame(0.0);
+        assert!(rt.find("gloss:block:0").is_some(), "gloss:block:0 must mount");
+        assert!(rt.find("gloss:block:14").is_some(), "gloss:block:14 must mount");
+        assert!(rt.find("gloss:cue:theta_sec1").is_some(), "theta cue must mount");
+        assert!(rt.find("gloss:cue:abstract_cite_2").is_some(), "citation cue must mount");
+        assert!(rt.find("gloss:margin:10").is_none(), "quiet baseline has no margin cards");
+        assert!(rt.find("gloss:interline:10").is_none(), "quiet baseline has no interline cards");
+    }
+
+    #[test]
     fn registered_scenes_match_expected_labs() {
         let names: Vec<&str> = scenes::SCENES.iter().map(|(n, _)| *n).collect();
         assert_eq!(names, ["smoke", "fold", "gloss", "saliency"]);
