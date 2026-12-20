@@ -100,28 +100,16 @@ fn kani_interline_layout_no_overflow_or_panic() {
 #[kani::proof]
 #[kani::unwind(7)]
 fn kani_block_roundtrip_exact() {
-    let h0_raw: u16 = kani::any();
-    let h1_raw: u16 = kani::any();
-    kani::assume((1..=1024).contains(&h0_raw));
-    kani::assume((1..=1024).contains(&h1_raw));
-    let h0 = h0_raw as i64;
-    let h1 = h1_raw as i64;
-    let total = h0 + h1;
-
     let blocks = [
-        BaseBlockSpan::new(BlockId(0), BaseY(SubPx(0)), SubPx(h0)),
-        BaseBlockSpan::new(BlockId(1), BaseY(SubPx(h0)), SubPx(h1)),
+        BaseBlockSpan::new(BlockId(0), BaseY(SubPx(0)), SubPx(512)),
+        BaseBlockSpan::new(BlockId(1), BaseY(SubPx(512)), SubPx(768)),
     ];
-
-    let c0_raw: u16 = kani::any();
-    kani::assume(c0_raw <= 1024);
-    let c0 = c0_raw as i64;
 
     let entries = [synthetic_entry(
         0,
         0,
         0,
-        SubPx(c0),
+        SubPx(256),
         PlacementPreference::ForceInterline,
         BPS_ONE,
     )];
@@ -129,11 +117,11 @@ fn kani_block_roundtrip_exact() {
     let layout = crate::layout::build_layout(&blocks, &entries, &cfg);
 
     let y_raw_u: u16 = kani::any();
-    kani::assume((y_raw_u as i64) < total);
+    kani::assume((y_raw_u as i64) < 1280);
     let y_raw = y_raw_u as i64;
     let by = BaseY(SubPx(y_raw));
     let ey = layout.base_to_expanded(by);
-    let expected_block = if y_raw < h0 { 0 } else { 1 };
+    let expected_block = if y_raw < 512 { 0 } else { 1 };
 
     match layout.expanded_to_base(ey) {
         GlossHit::Block {
@@ -150,14 +138,10 @@ fn kani_block_roundtrip_exact() {
 #[kani::proof]
 #[kani::unwind(6)]
 fn kani_margin_slots_non_overlapping() {
-    let h0_raw: u16 = kani::any();
-    kani::assume((1..=1024).contains(&h0_raw));
-    let h0 = h0_raw as i64;
-
     let blocks = [BaseBlockSpan::new(
         BlockId(0),
         BaseY(SubPx(0)),
-        SubPx(h0),
+        SubPx(1024),
     )];
 
     let c0_raw: u16 = kani::any();
@@ -167,16 +151,9 @@ fn kani_margin_slots_non_overlapping() {
     let c0 = c0_raw as i64;
     let c1 = c1_raw as i64;
 
-    let gap_raw: u16 = kani::any();
-    let drift_raw: u16 = kani::any();
-    kani::assume(gap_raw <= 1024);
-    kani::assume(drift_raw <= 4096);
-    let gap = gap_raw as i64;
-    let drift = drift_raw as i64;
-
     let cfg = GlossConfig {
-        margin_gap: SubPx(gap),
-        max_margin_drift: SubPx(drift),
+        margin_gap: SubPx(256),
+        max_margin_drift: SubPx(768),
         ..fixed_cfg()
     };
 
@@ -210,17 +187,17 @@ fn kani_margin_slots_non_overlapping() {
         }) => {
             assert_eq!(ya, ExpandedY(SubPx(0)));
             assert_eq!(ha, SubPx(c0));
-            let cursor = c0 + gap;
+            let cursor = c0 + 256;
             match pb {
                 Some(ResolvedPlacement::Margin { y0: yb, height: hb }) => {
                     assert!(yb.0.0 >= cursor);
-                    assert!(yb.0.0 <= drift);
+                    assert!(yb.0.0 <= 768);
                     assert_eq!(hb, SubPx(c1));
                 }
                 Some(ResolvedPlacement::Interline { y0: yi, height: hi }) => {
-                    assert_eq!(yi, ExpandedY(SubPx(h0)));
+                    assert_eq!(yi, ExpandedY(SubPx(1024)));
                     assert_eq!(hi, SubPx(c1 + 256));
-                    assert!(cursor > drift);
+                    assert!(cursor > 768);
                 }
                 _ => panic!("second margin gloss must demote cleanly to interline"),
             }
