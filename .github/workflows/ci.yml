@@ -114,8 +114,8 @@ jobs:
               throw "Missing or empty $p"
             }
           }
-          if (-not (Select-String -Path verification/out/scene_fold.json -Pattern "Scene Lab: Fold \(Stub\)" -Quiet)) {
-            throw "scene_fold.json missing expected fold scene header"
+          if (-not (Select-String -Path verification/out/scene_fold.json -Pattern "fold:block:0" -Quiet)) {
+            throw "scene_fold.json missing expected fold:block:0 element"
           }
       - name: Upload headless artifacts
         if: always()

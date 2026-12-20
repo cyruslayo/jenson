@@ -5,7 +5,7 @@ pub mod smoke;
 
 use core_units::{BaseY, BlockId, SubPx};
 use rune::tok::type_;
-use rune::{Color, Cx, El, el, text};
+use rune::{Color, Cx, El, KeyEvent, Tx, el, text};
 
 pub const SMOKE_MD: &str = include_str!("../../../../verification/fixtures/m0_smoke.md");
 
@@ -30,6 +30,7 @@ pub struct SmokeBlock {
 pub struct ReaderState {
     pub scene: SceneId,
     pub blocks: Vec<SmokeBlock>,
+    pub fold_lab: fold::FoldLabState,
 }
 
 impl Default for ReaderState {
@@ -59,6 +60,7 @@ impl Default for ReaderState {
         Self {
             scene: SceneId::Smoke,
             blocks,
+            fold_lab: fold::FoldLabState::default(),
         }
     }
 }
@@ -69,6 +71,20 @@ pub const SCENES: &[(&str, fn(&mut ReaderState))] = &[
     ("gloss", gloss::enter),
     ("saliency", saliency::enter),
 ];
+
+pub fn poll(s: &mut ReaderState, t_sec: f64, tx: &mut Tx) -> bool {
+    match s.scene {
+        SceneId::Fold => fold::poll(s, t_sec, tx),
+        _ => false,
+    }
+}
+
+pub fn on_key(s: &mut ReaderState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    match s.scene {
+        SceneId::Fold => fold::on_key(s, ev, tx),
+        _ => false,
+    }
+}
 
 pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
     match s.scene {

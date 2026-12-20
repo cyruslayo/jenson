@@ -7,6 +7,8 @@ use rune::AppSpec;
 fn main() {
     rune::run(AppSpec::<scenes::ReaderState> {
         scenes: scenes::SCENES,
+        poll: Some(scenes::poll),
+        on_key: Some(scenes::on_key),
         ..AppSpec::new(
             "Fluid Reader (M0)",
             (1280.0, 800.0),
@@ -44,6 +46,20 @@ mod tests {
             rect0.0[1],
             rect1.0[1]
         );
+    }
+
+    #[test]
+    fn fold_scene_mounts_first_block() {
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut state = scenes::ReaderState::default();
+        scenes::fold::enter(&mut state);
+        let mut rt = Runtime::new(state, scenes::view, (1280.0, 800.0), env);
+        rt.frame(0.0);
+        assert!(rt.find("fold:block:0").is_some(), "fold:block:0 must mount");
+        assert!(rt.find("fold:spine:0").is_none(), "baseline has zero fold spines");
     }
 
     #[test]

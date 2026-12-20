@@ -378,6 +378,7 @@ name = "reader"
 version = "0.1.0"
 dependencies = [
  "core-units",
+ "doc-fold",
  "doc-ingest",
  "reader-pipeline",
  "rune",
