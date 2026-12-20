@@ -9,8 +9,9 @@ license.workspace = true
 core-units.workspace = true
 doc-fold.workspace = true
 fluid-gloss.workspace = true
-read-wear.workspace = true
-span-anchor.workspace = true
+
+[dev-dependencies]
+bolero.workspace = true
 
 [lints]
 workspace = true

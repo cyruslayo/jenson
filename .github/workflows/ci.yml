@@ -114,6 +114,9 @@ jobs:
           run_one fluid-gloss kani_block_roundtrip_exact 60
           run_one fluid-gloss kani_margin_slots_non_overlapping 60
           run_one fluid-gloss kani_unravel_depth_and_prune_sound 60
+          run_one reader-pipeline kani_absorbed_spans_contiguous 60
+          run_one reader-pipeline kani_composed_focus_body_roundtrip_exact 60
+          run_one reader-pipeline kani_screen_margin_cards_non_overlapping 60
           echo "=== KANI HARNESS SUMMARY ==="
           for line in "${summary[@]}"; do
             echo "$line"
@@ -147,7 +150,7 @@ jobs:
         with:
           shared-key: rune-headless-windows
           cache-on-failure: true
-      - name: Run Rune headless smoke, fold, and gloss scenes
+      - name: Run Rune headless smoke, fold, gloss, and pipeline scenes
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path verification/out | Out-Null
@@ -158,6 +161,11 @@ jobs:
           cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --scene gloss --script verification/fixtures/gloss_03_interline.script.json --snap verification/out/gloss_03_interline.png --tree verification/out/gloss_03_interline.tree.json --at 0.6 --size 760x800
           cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --scene gloss --script verification/fixtures/gloss_04_unravel.script.json --snap verification/out/gloss_04_unravel.png --tree verification/out/gloss_04_unravel.tree.json --at 0.6 --size 1280x800
           cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --scene gloss --script verification/fixtures/gloss_05_anim.script.json --strip verification/out/gloss_05_anim.png --frames 6 --fps 30 --size 1280x800
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --scene pipeline --snap verification/out/pipe_01_quiet.png --tree verification/out/pipe_01_quiet.tree.json --at 0.0 --size 1280x800
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --scene pipeline --script verification/fixtures/pipeline_02_interline_fold.script.json --snap verification/out/pipe_02_interline_fold.png --tree verification/out/pipe_02_interline_fold.tree.json --at 0.6 --size 1280x800
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --scene pipeline --script verification/fixtures/pipeline_03_margin_fold.script.json --snap verification/out/pipe_03_margin_fold.png --tree verification/out/pipe_03_margin_fold.tree.json --at 0.6 --size 1280x800
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --scene pipeline --script verification/fixtures/pipeline_04_suppressed.script.json --snap verification/out/pipe_04_suppressed.png --tree verification/out/pipe_04_suppressed.tree.json --at 0.6 --size 1280x800
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --scene pipeline --script verification/fixtures/pipeline_05_anim.script.json --strip verification/out/pipe_05_anim.png --frames 6 --fps 30 --size 1280x800
 
           $expected = @(
             "m0_smoke.png", "m0_smoke.json", "scene_fold.png", "scene_fold.json",
@@ -165,7 +173,12 @@ jobs:
             "gloss_02_margin.png", "gloss_02_margin.tree.json",
             "gloss_03_interline.png", "gloss_03_interline.tree.json",
             "gloss_04_unravel.png", "gloss_04_unravel.tree.json",
-            "gloss_05_anim.png"
+            "gloss_05_anim.png",
+            "pipe_01_quiet.png", "pipe_01_quiet.tree.json",
+            "pipe_02_interline_fold.png", "pipe_02_interline_fold.tree.json",
+            "pipe_03_margin_fold.png", "pipe_03_margin_fold.tree.json",
+            "pipe_04_suppressed.png", "pipe_04_suppressed.tree.json",
+            "pipe_05_anim.png"
           )
           foreach ($f in $expected) {
             $p = "verification/out/$f"
@@ -232,6 +245,52 @@ jobs:
           if ([Math]::Abs($b2u[1] - ($b2q[1] + 252.0)) -gt 0.05) { throw "2nd-degree unravel stack must shift body by 68+80+104=252px" }
           if (-not (Has-Key $unravel "gloss:depth-cap")) { throw "depth-3 cap badge missing from unravel capture" }
           if (-not (Has-Key $unravel "gloss:depth-note:22")) { throw "depth-3 disabled note missing from 2nd-degree card" }
+          $p1 = Read-Tree "verification/out/pipe_01_quiet.tree.json"
+          if (Has-Key-Prefix $p1 "pipe:spine:") { throw "pipe quiet baseline must have no fold spines" }
+          if (Has-Key-Prefix $p1 "pipe:margin:") { throw "pipe quiet baseline must have no margin cards" }
+          if (Has-Key-Prefix $p1 "pipe:interline:") { throw "pipe quiet baseline must have no interline cards" }
+          if (Has-Key-Prefix $p1 "pipe:overlay:") { throw "pipe quiet baseline must have no overlay cards" }
+          foreach ($k in @("pipe:block:0", "pipe:block:2", "pipe:block:10", "pipe:block:21", "pipe:block:24", "pipe:cue:theta_s1", "pipe:cue:lambda_s2")) {
+            $null = Find-Rect $p1 $k
+          }
+
+          $p2 = Read-Tree "verification/out/pipe_02_interline_fold.tree.json"
+          $p2b2 = Find-Rect $p2 "pipe:block:2"
+          $p2card = Find-Rect $p2 "pipe:interline:100"
+          $p2b3 = Find-Rect $p2 "pipe:block:3"
+          $p2spine = Find-Rect $p2 "pipe:spine:0"
+          $p2b21 = Find-Rect $p2 "pipe:block:21"
+          $p2b24 = Find-Rect $p2 "pipe:block:24"
+          if ([Math]::Abs($p2card[1] - ($p2b2[1] + $p2b2[3])) -gt 0.05) { throw "pipe interline card is not seated immediately after block 2" }
+          if ([Math]::Abs($p2card[3] - 108.0) -gt 0.05) { throw "pipe interline card height must equal 100px content + 8px pad" }
+          if ([Math]::Abs($p2b3[1] - ($p2card[1] + $p2card[3])) -gt 0.05) { throw "pipe interline card must sit immediately above block 3 with zero seam" }
+          if ([Math]::Abs($p2spine[1] - ($p2b3[1] + $p2b3[3])) -gt 0.05) { throw "pipe fold spine must start immediately after block 3" }
+          if ([Math]::Abs($p2b21[1] - ($p2spine[1] + $p2spine[3])) -gt 0.05) { throw "pipe block 21 must start immediately below the fold spine" }
+          if ($p2b24[1] -le $p2b21[1]) { throw "pipe blocks 21..24 must sit below the fold spine" }
+          foreach ($k in @("pipe:block:4", "pipe:block:10", "pipe:block:20")) {
+            if (Has-Key $p2 $k) { throw "folded block $k must be absent from pipe interline capture" }
+          }
+
+          $p3 = Read-Tree "verification/out/pipe_03_margin_fold.tree.json"
+          $p3m0 = Find-Rect $p3 "pipe:margin:120"
+          $p3m1 = Find-Rect $p3 "pipe:margin:121"
+          if (($p3m0[1] + $p3m0[3] + 12.0) -gt ($p3m1[1] + 0.05)) { throw "post-fold pipeline margin cards overlap or violate margin_gap" }
+          if ([Math]::Abs($p3m0[2] - 280.0) -gt 0.05 -or [Math]::Abs($p3m1[2] - 280.0) -gt 0.05) { throw "pipeline margin card width mismatch" }
+          $null = Find-Rect $p3 "pipe:spine:0"
+          foreach ($k in @("pipe:block:4", "pipe:block:10", "pipe:block:20")) {
+            if (Has-Key $p3 $k) { throw "folded block $k must be absent from pipe margin capture" }
+          }
+
+          $p4 = Read-Tree "verification/out/pipe_04_suppressed.tree.json"
+          foreach ($k in @("pipe:margin:110", "pipe:interline:110", "pipe:overlay:110")) {
+            if (Has-Key $p4 $k) { throw "folded-anchor gloss 110 must be absent from placements ($k)" }
+          }
+          $p4hidden = $p4.elements | Where-Object { $_.key -eq "pipe:spine:0:hidden" } | Select-Object -First 1
+          if ($null -eq $p4hidden) { throw "pipe fold spine folded_gloss_count badge missing" }
+          if ($p4hidden.label -notmatch "1 gloss hidden") { throw "pipe fold spine badge must report 1 gloss hidden" }
+          $p4spine = $p4.elements | Where-Object { $_.key -eq "pipe:spine:0" } | Select-Object -First 1
+          if ($null -eq $p4spine -or $p4spine.label -notmatch "1 gloss hidden") { throw "pipe fold spine label must include folded_gloss_count" }
+
       - name: Upload headless artifacts
         if: always()
         uses: actions/upload-artifact@v4

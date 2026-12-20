@@ -1,5 +1,6 @@
 pub mod fold;
 pub mod gloss;
+pub mod pipeline;
 pub mod saliency;
 pub mod smoke;
 
@@ -15,6 +16,7 @@ pub enum SceneId {
     Smoke,
     Fold,
     Gloss,
+    Pipeline,
     Saliency,
 }
 
@@ -32,6 +34,7 @@ pub struct ReaderState {
     pub blocks: Vec<SmokeBlock>,
     pub fold_lab: fold::FoldLabState,
     pub gloss_lab: gloss::GlossLabState,
+    pub pipeline_lab: pipeline::PipelineLabState,
 }
 
 impl Default for ReaderState {
@@ -63,6 +66,7 @@ impl Default for ReaderState {
             blocks,
             fold_lab: fold::FoldLabState::default(),
             gloss_lab: gloss::GlossLabState::default(),
+            pipeline_lab: pipeline::PipelineLabState::default(),
         }
     }
 }
@@ -71,6 +75,7 @@ pub const SCENES: &[(&str, fn(&mut ReaderState))] = &[
     ("smoke", smoke::enter),
     ("fold", fold::enter),
     ("gloss", gloss::enter),
+    ("pipeline", pipeline::enter),
     ("saliency", saliency::enter),
 ];
 
@@ -78,6 +83,7 @@ pub fn poll(s: &mut ReaderState, t_sec: f64, tx: &mut Tx) -> bool {
     match s.scene {
         SceneId::Fold => fold::poll(s, t_sec, tx),
         SceneId::Gloss => gloss::poll(s, t_sec, tx),
+        SceneId::Pipeline => pipeline::poll(s, t_sec, tx),
         _ => false,
     }
 }
@@ -86,6 +92,7 @@ pub fn on_key(s: &mut ReaderState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     match s.scene {
         SceneId::Fold => fold::on_key(s, ev, tx),
         SceneId::Gloss => gloss::on_key(s, ev, tx),
+        SceneId::Pipeline => pipeline::on_key(s, ev, tx),
         _ => false,
     }
 }
@@ -95,6 +102,7 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
         SceneId::Smoke => smoke::view(s, cx),
         SceneId::Fold => fold::view(s, cx),
         SceneId::Gloss => gloss::view(s, cx),
+        SceneId::Pipeline => pipeline::view(s, cx),
         SceneId::Saliency => saliency::view(s, cx),
     }
 }

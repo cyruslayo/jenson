@@ -29,8 +29,7 @@ impl FoldState {
         }
     }
 
-    #[cfg(kani)]
-    pub(crate) fn with_capacity(cap: usize) -> Self {
+    pub fn with_capacity(cap: usize) -> Self {
         Self {
             folds: Vec::with_capacity(cap),
             next_fold_id: 0,

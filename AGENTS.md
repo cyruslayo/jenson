@@ -9,6 +9,7 @@
    - `doc-ingest`, `vault-store` (depends on `core-units`, no Rune dependencies).
 3. **Tier 3 — `apps/reader` (Rune Host & Scene Labs)**
    - Single binary hosting `apps/reader/src/scenes/` (`smoke`, `fold`, `gloss`, `saliency`) wired via `AppSpec::scenes`.
+   - Scene labs animated by Tier 1 fixed-point clocks (`step(dt)`): disable Rune's implicit exit/layout transitions on the animated subtree (`instant_changes()`, `motion(Spring::NONE)`, `tx.instant()`) so only deterministic layout motion renders.
 
 ## Firewall Rules
 - Windows: `powershell -File scripts/check-firewall.ps1`
@@ -27,6 +28,7 @@
   - In Kani harnesses over `Vec`, pre-allocate exact capacity (`with_capacity(N)`), use minimal `#[kani::unwind(...)]`, and verify post-conditions via loop-free `match slice` checks.
   - `bolero-smoke`: `cargo test --workspace --exclude reader --exclude doc-ingest --exclude vault-store`.
   - **Kani vs. `bolero` split:** Kani proves bounds, overflow freedom, canonical-structure, and exact bijection invariants (avoiding double-call symbolic division harnesses); `bolero` covers relational monotonicity, differential oracles, and full `i64`/`i128` domain equivalence.
+  - **Kani helper playbook:** Prefer streaming state-machine helpers (e.g., `MarginStacker`) shared by production and Kani proofs over stack arrays `[T; N]` to avoid CBMC heap multiplexers.
   - `rune-headless`: Windows `--snap`/`--tree` for `--scene smoke` and `--scene fold`, uploading `verification/out/` artifacts.
 
 ## Rune Headless CLI Quick Reference (rev `c0dd5bae36d5f76eb437ba91a6dd8d1763adcf47`)

@@ -83,6 +83,23 @@ mod tests {
     #[test]
     fn registered_scenes_match_expected_labs() {
         let names: Vec<&str> = scenes::SCENES.iter().map(|(n, _)| *n).collect();
-        assert_eq!(names, ["smoke", "fold", "gloss", "saliency"]);
+        assert_eq!(names, ["smoke", "fold", "gloss", "pipeline", "saliency"]);
+    }
+
+    #[test]
+    fn pipeline_scene_mounts_blocks_without_folds_or_glosses() {
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut state = scenes::ReaderState::default();
+        scenes::pipeline::enter(&mut state);
+        let mut rt = Runtime::new(state, scenes::view, (1280.0, 800.0), env);
+        rt.frame(0.0);
+        assert!(rt.find("pipe:block:0").is_some(), "pipe:block:0 must mount");
+        assert!(rt.find("pipe:block:24").is_some(), "pipe:block:24 must mount");
+        assert!(rt.find("pipe:spine:0").is_none(), "quiet baseline has zero fold spines");
+        assert!(rt.find("pipe:margin:120").is_none(), "quiet baseline has no margin cards");
+        assert!(rt.find("pipe:interline:100").is_none(), "quiet baseline has no interline cards");
     }
 }
