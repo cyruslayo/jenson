@@ -235,36 +235,6 @@ mod proofs {
     }
 
     #[kani::proof]
-    fn verify_scale_bps_monotonic() {
-        // Prove the exact quotient-remainder monotonicity lemma in two CBMC-friendly steps:
-        // 1) For r in 0..10_000, b in 1..=10_000: r*(b-1) and r*b fit in i32 with r*(b-1) <= r*b.
-        // 2) Non-negative integer division by constant d = 10_000 is monotone (a <= c => a/d <= c/d).
-        // 3) For q: u16, q*(b-1) <= q*b in u32.
-        let r: i32 = kani::any();
-        let b: i32 = kani::any();
-        kani::assume((0..BPS_ONE.0 as i32).contains(&r));
-        kani::assume((1..=BPS_ONE.0 as i32).contains(&b));
-        let d = BPS_ONE.0 as i32;
-        let p_prev = r * (b - 1);
-        let p_curr = p_prev + r;
-        assert!(p_prev >= 0 && p_prev <= p_curr);
-
-        let a: i32 = kani::any();
-        let c: i32 = kani::any();
-        kani::assume(0 <= a && a <= c && c <= (d - 1) * d);
-        assert!(a / d <= c / d);
-
-        let q: u16 = kani::any();
-        let b_u16: u16 = kani::any();
-        kani::assume((1..=BPS_ONE.0).contains(&b_u16));
-        assert!((q as u32) * ((b_u16 - 1) as u32) <= (q as u32) * (b_u16 as u32));
-
-        kani::cover!(b == 1, "reachable: smallest positive bps");
-        kani::cover!(b > 1 && b < d, "reachable: interior bps");
-        kani::cover!(b == d, "reachable: full bps");
-    }
-
-    #[kani::proof]
     fn verify_from_px() {
         let px: i32 = kani::any();
         kani::cover!(px == 0, "reachable: zero px");

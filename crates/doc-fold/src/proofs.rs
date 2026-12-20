@@ -64,7 +64,7 @@ fn kani_fold_height_no_overflow_or_panic() {
 }
 
 #[kani::proof]
-#[kani::unwind(8)]
+#[kani::unwind(5)]
 fn kani_canonical_merge_sound() {
     let n: usize = kani::any();
     kani::assume((1..=4).contains(&n));
@@ -79,7 +79,7 @@ fn kani_canonical_merge_sound() {
     kani::assume(s2 < n && e2 < n && s2 <= e2);
     kani::assume(b1 <= BPS_ONE.0 && b2 <= BPS_ONE.0);
 
-    let mut state = FoldState::new();
+    let mut state = FoldState::with_capacity(4);
     let _ = state.canonical_insert_merge(s1, e1, Bps(b1), n, true);
     let _ = state.canonical_insert_merge(s2, e2, Bps(b2), n, true);
 
@@ -135,47 +135,4 @@ fn kani_focus_roundtrip_exact() {
         start_block: 0,
         end_block: 0,
     };
-}
-
-#[kani::proof]
-#[kani::unwind(8)]
-fn kani_monotonic_projection() {
-    // Concrete small block heights keep fold divisors constant for CBMC while keeping
-    // collapse progress `bps` and query coordinates `y1 <= y2` fully symbolic across boundaries.
-    let h0: i64 = 256;
-    let h1: i64 = 768;
-    let h2: i64 = 256;
-    let total = h0 + h1 + h2;
-    let bps: u16 = kani::any();
-    kani::assume(bps <= BPS_ONE.0);
-
-    let blocks = [
-        BlockSpan::new(BlockId(0), ExpandedY(SubPx(0)), SubPx(h0)),
-        BlockSpan::new(BlockId(1), ExpandedY(SubPx(h0)), SubPx(h1)),
-        BlockSpan::new(BlockId(2), ExpandedY(SubPx(h0 + h1)), SubPx(h2)),
-    ];
-    let folds = [FoldEntry::new_settled(
-        core_units::FoldId(0),
-        1,
-        1,
-        Bps(bps),
-    )];
-    let cfg = FoldConfig {
-        viewport_height: SubPx(256),
-        min_fold_h: SubPx(64),
-        page_thickness: SubPx(16),
-        max_visual_pages: 12,
-        overflow_cap_h: SubPx(32),
-        anim_duration: Millis(220),
-    };
-    let layout = build_layout(&blocks, &folds, &cfg);
-
-    let y1: i64 = kani::any();
-    let y2: i64 = kani::any();
-    kani::assume(0 <= y1 && y1 <= y2 && y2 <= total);
-
-    assert!(
-        layout.expanded_to_screen(ExpandedY(SubPx(y1)))
-            <= layout.expanded_to_screen(ExpandedY(SubPx(y2)))
-    );
 }

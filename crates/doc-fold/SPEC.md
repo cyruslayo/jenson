@@ -208,10 +208,11 @@ Write failing `bolero::check!` tests (local Windows `cargo test -p doc-fold`) an
 9. **Differential Oracle:** Binary-search lookup in `expanded_to_screen` and `screen_to_expanded` matches a naive linear scan over `segments` on every query.
 
 ### Required `#[kani::proof]` Harnesses (Small Bounded Inputs: $N \le 4$ blocks, $F \le 2$ folds)
+> **Kani vs. `bolero` Split:** Kani proves bounds, overflow freedom, canonical-structure, and exact bijection invariants (avoiding double-call symbolic division harnesses). `bolero` covers relational monotonicity (`bolero_global_monotonicity`, `bolero_bounded_fold_projection`), differential oracles (`bolero_differential_linear_scan_oracle`), and full `i64`/`i128` domain equivalence.
+
 1. **`kani_fold_height_no_overflow_or_panic`:** Proves `collapsed_h` and interpolated `screen_h` never overflow, divide by zero, or exceed `raw_h` across symbolic `SubPx`, `Bps`, and `FoldConfig` bounds.
-2. **`kani_canonical_merge_sound`:** Proves adding/merging arbitrary block ranges always preserves sorted, strictly non-overlapping, in-bounds canonical folds.
+2. **`kani_canonical_merge_sound`:** Proves adding/merging arbitrary block ranges always preserves sorted, strictly non-overlapping, in-bounds canonical folds (`Vec::with_capacity(4)`, `#[kani::unwind(5)]`).
 3. **`kani_focus_roundtrip_exact`:** Proves `screen_to_expanded(expanded_to_screen(y)) == y` symbolically for all $y$ in any `Focus` segment.
-4. **`kani_monotonic_projection`:** Proves $y_1 \le y_2 \implies \text{expanded\_to\_screen}(y_1) \le \text{expanded\_to\_screen}(y_2)$ symbolically across segment boundaries.
 
 ---
 

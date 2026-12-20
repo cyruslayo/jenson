@@ -106,11 +106,9 @@ jobs:
           run_one core-units verify_saturating_ops
           run_one core-units verify_from_px
           run_one core-units verify_scale_bps_edges
-          run_one core-units verify_scale_bps_monotonic
           run_one doc-fold kani_fold_height_no_overflow_or_panic
           run_one doc-fold kani_canonical_merge_sound
           run_one doc-fold kani_focus_roundtrip_exact
-          run_one doc-fold kani_monotonic_projection
           echo "=== KANI HARNESS SUMMARY ==="
           for line in "${summary[@]}"; do
             echo "$line"

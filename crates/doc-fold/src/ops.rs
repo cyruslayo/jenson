@@ -29,6 +29,15 @@ impl FoldState {
         }
     }
 
+    #[cfg(kani)]
+    pub(crate) fn with_capacity(cap: usize) -> Self {
+        Self {
+            folds: Vec::with_capacity(cap),
+            next_fold_id: 0,
+            anim_duration: Millis(220),
+        }
+    }
+
     #[inline]
     pub fn folds(&self) -> &[FoldEntry] {
         &self.folds
@@ -111,8 +120,16 @@ impl FoldState {
     }
 
     fn prune_zero_settled(&mut self) {
-        self.folds
-            .retain(|f| !(is_zero_bps(f.current_bps) && is_zero_bps(f.target_bps)));
+        let mut write = 0usize;
+        let len = self.folds.len();
+        for read in 0..len {
+            let f = self.folds[read];
+            if !(is_zero_bps(f.current_bps) && is_zero_bps(f.target_bps)) {
+                self.folds[write] = f;
+                write += 1;
+            }
+        }
+        self.folds.truncate(write);
     }
 
     fn alloc_id(&mut self) -> FoldId {
@@ -227,8 +244,11 @@ impl FoldState {
         let mut chosen_id: Option<FoldId> = None;
 
         // Overlap check: strictly overlapping only (touching folds end + 1 == start remain distinct).
-        let mut kept = Vec::with_capacity(self.folds.len() + 1);
-        for existing in self.folds.drain(..) {
+        // Compact in place via index loop + truncate so no `Vec::drain` drop-guard machinery runs.
+        let mut write = 0usize;
+        let len = self.folds.len();
+        for read in 0..len {
+            let existing = self.folds[read];
             let overlaps = existing.end_block >= merged_start && existing.start_block <= merged_end;
             if overlaps {
                 merged_start = merged_start.min(existing.start_block);
@@ -244,9 +264,11 @@ impl FoldState {
                     _ => existing.id,
                 });
             } else {
-                kept.push(existing);
+                self.folds[write] = existing;
+                write += 1;
             }
         }
+        self.folds.truncate(write);
 
         let id = chosen_id.unwrap_or_else(|| self.alloc_id());
         let mut entry = FoldEntry {
@@ -263,9 +285,18 @@ impl FoldState {
             entry.from_bps = entry.target_bps;
         }
 
-        let insert_pos = kept.partition_point(|f| f.start_block < entry.start_block);
-        kept.insert(insert_pos, entry);
-        self.folds = kept;
+        let mut insert_pos = 0usize;
+        while insert_pos < self.folds.len()
+            && self.folds[insert_pos].start_block < entry.start_block
+        {
+            insert_pos += 1;
+        }
+        self.folds.push(entry);
+        let mut pos = self.folds.len() - 1;
+        while pos > insert_pos {
+            self.folds.swap(pos - 1, pos);
+            pos -= 1;
+        }
 
         if instant {
             self.prune_zero_settled();

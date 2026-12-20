@@ -22,8 +22,9 @@
   - Rune headless captures (`--snap`, `--strip`, `--tree`, `--script`) against `--scene <name>` into `target/snaps/`.
 - **Linux CI (`.github/workflows/ci.yml`):**
   - `firewall-and-test`: Ubuntu (`mesa-vulkan-drivers`, `libvulkan1`, `libxkbcommon-dev`, `libwayland-dev`, `--exclude reader` on `cargo test`) + Windows.
-  - `kani`: `cargo kani --workspace --exclude reader --exclude doc-ingest --exclude vault-store` (`kani` is **not** installed locally on Windows).
+  - `kani`: per-harness `timeout 60 cargo kani -p <crate> --harness <name>` across `core-units` and `doc-fold` (`kani` is **not** installed locally on Windows).
   - `bolero-smoke`: `cargo test --workspace --exclude reader --exclude doc-ingest --exclude vault-store`.
+  - **Kani vs. `bolero` split:** Kani proves bounds, overflow freedom, canonical-structure, and exact bijection invariants (avoiding double-call symbolic division harnesses); `bolero` covers relational monotonicity, differential oracles, and full `i64`/`i128` domain equivalence.
   - `rune-headless`: Windows `--snap`/`--tree` for `--scene smoke` and `--scene fold`, uploading `verification/out/` artifacts.
 
 ## Rune Headless CLI Quick Reference (rev `c0dd5bae36d5f76eb437ba91a6dd8d1763adcf47`)
