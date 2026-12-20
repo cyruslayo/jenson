@@ -77,6 +77,7 @@ jobs:
       - name: Run Kani proofs (core-units)
         run: timeout 300 cargo kani -p core-units
       - name: Run Kani proofs (doc-fold)
+        if: ${{ !cancelled() }}
         run: timeout 300 cargo kani -p doc-fold
 
   bolero-smoke:

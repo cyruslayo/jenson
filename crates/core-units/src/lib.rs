@@ -66,7 +66,12 @@ impl SubPx {
     #[inline]
     pub const fn scale_bps(self, bps: Bps) -> Self {
         let clamped = if bps.0 > BPS_ONE.0 { BPS_ONE.0 } else { bps.0 };
-        Self((((self.0 as i128) * (clamped as i128)) / (BPS_ONE.0 as i128)) as i64)
+        let d = BPS_ONE.0 as i64;
+        let b = clamped as i64;
+        let q = self.0 / d;
+        let r = self.0 % d;
+        let rem_scaled = ((r as i32) * (b as i32)) / (BPS_ONE.0 as i32);
+        Self(q * b + rem_scaled as i64)
     }
 
     #[inline]
@@ -162,6 +167,24 @@ mod tests {
             .for_each(|&(raw, bps_raw)| {
                 let bounded = raw.rem_euclid(MAX_SUBPX + 1);
                 props::check_scale_bps(bounded, bps_raw);
+            });
+    }
+
+    #[test]
+    fn bolero_scale_bps_i128_equiv() {
+        let check = |raw: i64, bps_raw: u16| {
+            let clamped = bps_raw.min(BPS_ONE.0);
+            let expected = (((raw as i128) * (clamped as i128)) / (BPS_ONE.0 as i128)) as i64;
+            assert_eq!(SubPx(raw).scale_bps(Bps(bps_raw)).0, expected);
+        };
+        for bps in [0, 1, 5_000, 9_999, 10_000, u16::MAX] {
+            check(i64::MIN, bps);
+            check(i64::MAX, bps);
+        }
+        bolero::check!()
+            .with_type::<(i64, u16)>()
+            .for_each(|&(raw, bps_raw)| {
+                check(raw, bps_raw);
             });
     }
 

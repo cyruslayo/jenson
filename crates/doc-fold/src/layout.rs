@@ -1,5 +1,5 @@
 use alloc::vec::Vec;
-use core_units::{BPS_ONE, BlockId, Bps, ExpandedY, SUBPX_PER_PX, ScreenY, SubPx};
+use core_units::{BlockId, Bps, ExpandedY, SUBPX_PER_PX, ScreenY, SubPx};
 
 use crate::types::{
     BlockSpan, FlipPreview, FoldConfig, FoldEntry, FoldSegment, HitResult, SegmentKind, clamp_bps,
@@ -160,39 +160,39 @@ pub(crate) fn compute_fold_metrics(
     current_bps: Bps,
     cfg: &FoldConfig,
 ) -> FoldMetrics {
-    let raw = if raw_h.0 < 0 { 0i128 } else { raw_h.0 as i128 };
+    let raw = if raw_h.0 < 0 { 0i64 } else { raw_h.0 };
     let page_unit = cfg.sanitized_page_unit();
-    let total_pages_i128 = if raw == 0 {
-        1i128
+    let total_pages_i64 = if raw == 0 {
+        1i64
     } else {
-        (raw + page_unit - 1) / page_unit
+        (raw - 1) / page_unit + 1
     };
-    let total_pages = if total_pages_i128 > u32::MAX as i128 {
+    let total_pages = if total_pages_i64 > u32::MAX as i64 {
         u32::MAX
     } else {
-        total_pages_i128 as u32
+        total_pages_i64 as u32
     };
     let visible_pages = total_pages.min(cfg.max_visual_pages);
     let overflow_pages = total_pages.saturating_sub(visible_pages);
 
     let min_h = if cfg.min_fold_h.0 < 0 {
-        0i128
+        0i64
     } else {
-        cfg.min_fold_h.0 as i128
+        cfg.min_fold_h.0
     };
     let thick = if cfg.page_thickness.0 < 0 {
-        0i128
+        0i64
     } else {
-        cfg.page_thickness.0 as i128
+        cfg.page_thickness.0
     };
     let cap = if cfg.overflow_cap_h.0 < 0 {
-        0i128
+        0i64
     } else {
-        cfg.overflow_cap_h.0 as i128
+        cfg.overflow_cap_h.0
     };
 
-    let extra_pages = visible_pages.saturating_sub(1) as i128;
-    let overflow_extra = if overflow_pages > 0 { cap } else { 0i128 };
+    let extra_pages = visible_pages.saturating_sub(1) as i64;
+    let overflow_extra = if overflow_pages > 0 { cap } else { 0i64 };
     let target_collapsed = min_h
         .saturating_add(extra_pages.saturating_mul(thick))
         .saturating_add(overflow_extra);
@@ -202,17 +202,16 @@ pub(crate) fn compute_fold_metrics(
         raw
     };
 
-    let p = clamp_bps(current_bps).0 as i128;
     let delta = raw - collapsed;
-    let reduction = (delta * p) / (BPS_ONE.0 as i128);
-    let screen_h = raw - reduction;
+    let reduction = SubPx(delta).scale_bps(clamp_bps(current_bps));
+    let screen_h = raw - reduction.0;
 
     FoldMetrics {
         total_pages,
         visible_pages,
         overflow_pages,
-        collapsed_h: SubPx(collapsed as i64),
-        screen_h: SubPx(screen_h as i64),
+        collapsed_h: SubPx(collapsed),
+        screen_h: SubPx(screen_h),
     }
 }
 

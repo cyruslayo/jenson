@@ -48,12 +48,12 @@ impl Default for FoldConfig {
 
 impl FoldConfig {
     #[inline]
-    pub(crate) fn sanitized_page_unit(self) -> i128 {
+    pub(crate) fn sanitized_page_unit(self) -> i64 {
         let raw = self.viewport_height.0;
         if raw < SUBPX_PER_PX {
-            SUBPX_PER_PX as i128
+            SUBPX_PER_PX
         } else {
-            raw as i128
+            raw
         }
     }
 }
