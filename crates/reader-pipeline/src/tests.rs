@@ -41,7 +41,12 @@ fn instant_cfg() -> PipelineConfig {
             anim_duration: Millis(0),
             ..FoldConfig::default()
         },
+        ..PipelineConfig::default()
     }
+}
+
+fn new_state(block_count: usize) -> PipelineState {
+    PipelineState::new(block_count, read_wear::WearConfig::default())
 }
 
 fn gloss_op_from_spec(spec: GlossOpSpec, block_count: usize) -> GlossOp {
@@ -143,14 +148,17 @@ fn op_from_spec(spec: OpSpec, block_count: usize) -> PipelineOp {
         2 => PipelineOp::Batch {
             gloss: Some(gloss_op),
             fold: Some(fold_op),
+            wear: None,
         },
         3 => PipelineOp::Batch {
             gloss: Some(gloss_op),
             fold: None,
+            wear: None,
         },
         _ => PipelineOp::Batch {
             gloss: None,
             fold: Some(fold_op),
+            wear: None,
         },
     }
 }
@@ -232,7 +240,7 @@ fn bolero_absorbed_span_contiguity() {
             let h_px: Vec<u16> = heights.iter().take(12).map(|&h| (h % 320) + 20).collect();
             let blocks = blocks_from_heights_px(&h_px);
             let cfg = PipelineConfig::default();
-            let mut state = PipelineState::new();
+            let mut state = new_state(blocks.len());
             let bounded: Vec<OpSpec> = specs.iter().take(8).copied().collect();
             apply_seq(&mut state, &blocks, &cfg, &bounded);
 
@@ -277,7 +285,7 @@ fn bolero_global_monotonicity_base_to_screen() {
             let h_px: Vec<u16> = heights.iter().take(12).map(|&h| (h % 320) + 20).collect();
             let blocks = blocks_from_heights_px(&h_px);
             let cfg = PipelineConfig::default();
-            let mut state = PipelineState::new();
+            let mut state = new_state(blocks.len());
             let bounded: Vec<OpSpec> = specs.iter().take(8).copied().collect();
             apply_seq(&mut state, &blocks, &cfg, &bounded);
             let layout = state.layout(&blocks, &cfg);
@@ -310,7 +318,7 @@ fn bolero_exact_composed_focus_bijection() {
             let h_px: Vec<u16> = heights.iter().take(12).map(|&h| (h % 320) + 20).collect();
             let blocks = blocks_from_heights_px(&h_px);
             let cfg = PipelineConfig::default();
-            let mut state = PipelineState::new();
+            let mut state = new_state(blocks.len());
             let bounded: Vec<OpSpec> = specs.iter().take(8).copied().collect();
             apply_seq(&mut state, &blocks, &cfg, &bounded);
             let layout = state.layout(&blocks, &cfg);
@@ -351,7 +359,7 @@ fn bolero_folded_anchor_gloss_suppression() {
             let h_px: Vec<u16> = heights.iter().take(10).map(|&h| (h % 240) + 20).collect();
             let blocks = blocks_from_heights_px(&h_px);
             let cfg = PipelineConfig::default();
-            let mut state = PipelineState::new();
+            let mut state = new_state(blocks.len());
             let bounded: Vec<OpSpec> = specs.iter().take(10).copied().collect();
             apply_seq(&mut state, &blocks, &cfg, &bounded);
             let layout = state.layout(&blocks, &cfg);
@@ -399,8 +407,9 @@ fn bolero_post_fold_margin_separation() {
                     ..GlossConfig::default()
                 },
                 fold: FoldConfig::default(),
+                ..PipelineConfig::default()
             };
-            let mut state = PipelineState::new();
+            let mut state = new_state(blocks.len());
             let bounded: Vec<OpSpec> = specs.iter().take(10).copied().collect();
             apply_seq(&mut state, &blocks, &cfg, &bounded);
             let layout = state.layout(&blocks, &cfg);
@@ -456,7 +465,7 @@ fn bolero_stationary_scroll_delta_anchor_stability() {
             let h_px: Vec<u16> = heights.iter().take(10).map(|&h| (h % 240) + 20).collect();
             let blocks = blocks_from_heights_px(&h_px);
             let cfg = PipelineConfig::default();
-            let mut state = PipelineState::new();
+            let mut state = new_state(blocks.len());
             let bounded: Vec<OpSpec> = specs.iter().take(8).copied().collect();
             let k = (*anchor_sel as usize) % blocks.len();
             let anchor = BlockId(k as u32);
@@ -490,7 +499,7 @@ fn bolero_preview_purity_and_unified_convergence() {
             let h_px: Vec<u16> = heights.iter().take(10).map(|&h| (h % 240) + 20).collect();
             let blocks = blocks_from_heights_px(&h_px);
             let cfg = PipelineConfig::default();
-            let mut state = PipelineState::new();
+            let mut state = new_state(blocks.len());
             let bounded: Vec<OpSpec> = specs.iter().take(6).copied().collect();
             for &spec in &bounded {
                 let op = op_from_spec(spec, blocks.len());
@@ -554,7 +563,7 @@ fn bolero_preview_purity_and_unified_convergence() {
 fn empty_document_is_safe_and_inert() {
     let blocks: [BaseBlockSpan; 0] = [];
     let cfg = instant_cfg();
-    let mut state = PipelineState::new();
+    let mut state = new_state(blocks.len());
     let layout = state.layout(&blocks, &cfg);
 
     assert!(layout.absorbed_spans().is_empty());
@@ -612,7 +621,7 @@ fn batch_op_opens_gloss_and_folds_in_single_commit() {
     let heights = [100u16; 8];
     let blocks = blocks_from_heights_px(&heights);
     let cfg = instant_cfg();
-    let mut state = PipelineState::new();
+    let mut state = new_state(blocks.len());
 
     let op = PipelineOp::Batch {
         gloss: Some(GlossOp::Open {
@@ -628,6 +637,7 @@ fn batch_op_opens_gloss_and_folds_in_single_commit() {
             end: 6,
             target_bps: BPS_ONE,
         }),
+        wear: None,
     };
     let res = state.commit(&blocks, &cfg, op, Some(BlockId(3)));
     assert_eq!(res.gloss_result, Some(UnravelResult::Applied));
@@ -697,7 +707,7 @@ fn dim_overlay_degrades_when_screen_drift_exceeds_max_margin_drift() {
     let cfg = instant_cfg();
 
     let build = |card0_h_px: i32| {
-        let mut state = PipelineState::new();
+        let mut state = new_state(blocks.len());
         let _ = state.commit(
             &blocks,
             &cfg,
@@ -813,7 +823,7 @@ fn step_is_non_short_circuiting_and_both_animations_advance() {
     let heights = [100u16; 8];
     let blocks = blocks_from_heights_px(&heights);
     let cfg = PipelineConfig::default();
-    let mut state = PipelineState::new();
+    let mut state = new_state(blocks.len());
 
     let res = state.commit(
         &blocks,
@@ -832,6 +842,7 @@ fn step_is_non_short_circuiting_and_both_animations_advance() {
                 end: 6,
                 target_bps: BPS_ONE,
             }),
+            wear: None,
         },
         None,
     );
@@ -868,7 +879,7 @@ fn folded_anchor_gloss_suppression_hit_and_hover_flip() {
     let heights = [100u16; 6];
     let blocks = blocks_from_heights_px(&heights);
     let cfg = instant_cfg();
-    let mut state = PipelineState::new();
+    let mut state = new_state(blocks.len());
 
     let _ = state.commit(
         &blocks,
@@ -1008,7 +1019,7 @@ fn commit_without_anchor_returns_zero_scroll_delta() {
     let heights = [100u16; 4];
     let blocks = blocks_from_heights_px(&heights);
     let cfg = instant_cfg();
-    let mut state = PipelineState::new();
+    let mut state = new_state(blocks.len());
     let res = state.commit(
         &blocks,
         &cfg,

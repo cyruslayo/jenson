@@ -398,6 +398,8 @@ dependencies = [
  "core-units",
  "doc-fold",
  "fluid-gloss",
+ "read-wear",
+ "span-anchor",
 ]
 
 [[package]]

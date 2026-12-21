@@ -1,40 +1,56 @@
 use alloc::vec::Vec;
-use core_units::{BaseY, BlockId, FoldId, GlossId, Millis, ScreenY, SubPx};
-use doc_fold::{BlockSpan, FlipPreview, FoldLayout, FoldState, HitResult};
+use core_units::{BaseY, BlockId, Bps, FoldId, GlossId, Millis, ScreenY, SubPx};
+use doc_fold::{
+    BlockSpan, FlipPreview, FoldDirection, FoldLayout, FoldOp, FoldState, HitResult,
+};
 use fluid_gloss::{BaseBlockSpan, GlossHit, GlossLayout, GlossState};
+use read_wear::{BlockVisualStyle, ScrollbarMark, WearConfig, WearOp, WearState};
+use span_anchor::{AnchorResolution, resolve_anchor};
 
-use crate::compose::{absorb_block_spans, build_screen_placements};
+use crate::compose::{
+    AnchorClass, absorb_block_spans, active_fold_for_block, block_screen_spans,
+    build_screen_placements, classify_resolved_anchor, fold_summary_slot,
+};
 use crate::types::{
-    FoldSpineSummary, PipelineCommitResult, PipelineConfig, PipelineHit, PipelineOp,
-    ScreenGlossPlacement,
+    FoldSpineSummary, OrphanedAnchor, PipelineCommitResult, PipelineConfig, PipelineHit,
+    PipelineOp, ScreenAnchorHighlight, ScreenGlossPlacement,
 };
 
-/// Canonical pipeline state: composes the gloss state (BaseY -> ExpandedY) and
-/// the fold state (ExpandedY -> ScreenY) on one deterministic virtual clock.
+/// Canonical pipeline state: composes the gloss state (BaseY -> ExpandedY), the
+/// fold state (ExpandedY -> ScreenY), and orthogonal read-wear state on one
+/// deterministic virtual clock.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PipelineState {
     pub(crate) gloss: GlossState,
     pub(crate) fold: FoldState,
+    pub(crate) wear: WearState,
 }
 
 impl Default for PipelineState {
     fn default() -> Self {
-        Self::new()
+        Self::new(0, WearConfig::default())
     }
 }
 
 impl PipelineState {
-    pub const fn new() -> Self {
+    pub fn new(block_count: usize, wear_cfg: WearConfig) -> Self {
         Self {
             gloss: GlossState::new(),
             fold: FoldState::new(),
+            wear: WearState::new(block_count, wear_cfg),
         }
     }
 
-    pub fn with_capacity(gloss_cap: usize, fold_cap: usize) -> Self {
+    pub fn with_capacity(
+        gloss_cap: usize,
+        fold_cap: usize,
+        block_count: usize,
+        wear_cfg: WearConfig,
+    ) -> Self {
         Self {
             gloss: GlossState::with_capacity(gloss_cap),
             fold: FoldState::with_capacity(fold_cap),
+            wear: WearState::new(block_count, wear_cfg),
         }
     }
 
@@ -46,6 +62,23 @@ impl PipelineState {
     #[inline]
     pub fn fold_state(&self) -> &FoldState {
         &self.fold
+    }
+
+    #[inline]
+    pub fn wear_state(&self) -> &WearState {
+        &self.wear
+    }
+
+    /// True while any block's GP-TSM opacity transition is still in flight.
+    pub fn wear_is_animating(&self) -> bool {
+        let mut idx = 0usize;
+        while idx < self.wear.block_count() {
+            if self.wear.current_opacity_bps(idx) != self.wear.target_opacity_bps(idx) {
+                return true;
+            }
+            idx += 1;
+        }
+        false
     }
 
     /// Pure non-mutating feed-forward preview of op applied instantaneously.
@@ -60,11 +93,13 @@ impl PipelineState {
         instant.gloss.anim_duration = Millis(0);
         instant.fold.anim_duration = Millis(0);
         let _ = scratch.apply_op(blocks, &instant, op.clone());
+        // WearState owns its transition config, so snap any opacity transition on the clone.
+        let _ = scratch.wear.step(Millis(u64::MAX));
         scratch.layout(blocks, cfg)
     }
 
-    /// Mutate gloss and/or fold state, computing the single scroll_delta that keeps
-    /// anchor_block stationary on screen across simultaneous expansions and folds.
+    /// Mutate gloss, fold, and/or wear state, computing the single scroll_delta that
+    /// keeps anchor_block stationary on screen across simultaneous expansions and folds.
     pub fn commit(
         &mut self,
         blocks: &[BaseBlockSpan],
@@ -83,7 +118,8 @@ impl PipelineState {
             _ => SubPx(0),
         };
         let animating = self.gloss.entries().iter().any(|e| e.is_animating())
-            || self.fold.folds().iter().any(|f| f.is_animating());
+            || self.fold.folds().iter().any(|f| f.is_animating())
+            || self.wear_is_animating();
         PipelineCommitResult {
             scroll_delta,
             animating,
@@ -92,26 +128,130 @@ impl PipelineState {
         }
     }
 
-    /// Advance both gloss and fold animations on the shared virtual clock.
-    /// Both sub-states always advance (no short-circuit on the first result).
+    /// Advance gloss, fold, and wear animations on the shared virtual clock.
+    /// All three sub-states always advance (no short-circuit on earlier results).
+    /// Dwell accrues on the focused block only; an unfocused pipeline is idle.
     pub fn step(&mut self, dt: Millis) -> bool {
+        if dt.0 > 0
+            && let Some(block_index) = self.wear.focused_block()
+        {
+            self.wear.commit(WearOp::RecordDwell { block_index, dt });
+        }
         let gloss_active = self.gloss.step(dt);
         let fold_active = self.fold.step(dt);
-        gloss_active | fold_active
+        let wear_active = self.wear.step(dt);
+        gloss_active | fold_active | wear_active
     }
 
-    /// Materialize the single-pass composed layout (BaseY -> ExpandedY -> ScreenY).
+    /// Materialize the single-pass composed layout (BaseY -> ExpandedY -> ScreenY)
+    /// with empty anchors/doc texts (Stage 1 ergonomics + Stage 2 wear projection).
     pub fn layout(&self, blocks: &[BaseBlockSpan], cfg: &PipelineConfig) -> PipelineLayout {
+        self.layout_with_anchors(blocks, &[], &[], cfg)
+    }
+
+    /// Materialize Stage 1 geometry plus Stage 2 wear styles, folded scrollbar marks,
+    /// fold-aware anchor highlights, spine anchor counts, and orphaned excerpts.
+    pub fn layout_with_anchors(
+        &self,
+        blocks: &[BaseBlockSpan],
+        doc_texts: &[&str],
+        anchors: &[crate::AnchorEntry],
+        cfg: &PipelineConfig,
+    ) -> PipelineLayout {
         let gloss_layout = self.gloss.layout(blocks, &cfg.gloss);
         let absorbed = absorb_block_spans(blocks, &gloss_layout);
         let fold_layout = self.fold.layout(&absorbed, &cfg.fold);
         let built = build_screen_placements(&gloss_layout, &fold_layout, &cfg.gloss);
+        let placements = built.placements;
+        let mut summaries = built.summaries;
+
+        let block_styles = self.wear.styles();
+        let screen_spans = block_screen_spans(&fold_layout, &absorbed);
+        let scrollbar_marks = self.wear.scrollbar_marks(
+            &screen_spans,
+            fold_layout.total_screen_h(),
+            cfg.scrollbar_track_height,
+            cfg.scrollbar_min_mark_height,
+        );
+
+        let mut highlights: Vec<ScreenAnchorHighlight> = Vec::new();
+        let mut orphaned_anchors: Vec<OrphanedAnchor> = Vec::new();
+        for entry in anchors {
+            match resolve_anchor(doc_texts, &entry.anchor, &cfg.anchor) {
+                AnchorResolution::Orphaned => {
+                    if classify_resolved_anchor(false, false, 0) == AnchorClass::Orphaned {
+                        orphaned_anchors.push(OrphanedAnchor {
+                            id: entry.id,
+                            quote: entry.anchor.quote.clone(),
+                        });
+                    }
+                }
+                AnchorResolution::Resolved {
+                    span,
+                    tier,
+                    confidence,
+                    ambiguous,
+                } => {
+                    let block_idx = span.block.0 as usize;
+                    let fold_id = active_fold_for_block(&fold_layout, block_idx);
+                    let fold_slot = fold_id.and_then(|id| fold_summary_slot(&summaries, id));
+                    let class =
+                        classify_resolved_anchor(true, fold_slot.is_some(), fold_slot.unwrap_or(0));
+                    match class {
+                        AnchorClass::Folded(slot) => {
+                            if let Some(summary) = summaries.get_mut(slot) {
+                                summary.folded_anchor_count =
+                                    summary.folded_anchor_count.saturating_add(1);
+                            } else {
+                                orphaned_anchors.push(OrphanedAnchor {
+                                    id: entry.id,
+                                    quote: entry.anchor.quote.clone(),
+                                });
+                            }
+                        }
+                        AnchorClass::Active => {
+                            if let (Some(block), Some(expanded_block)) = (
+                                blocks.get(block_idx),
+                                gloss_layout.expanded_blocks().get(block_idx),
+                            ) {
+                                let block_y0 = fold_layout.expanded_to_screen(expanded_block.y0);
+                                highlights.push(ScreenAnchorHighlight {
+                                    id: entry.id,
+                                    block: span.block,
+                                    byte_start: span.byte_start,
+                                    byte_end: span.byte_end,
+                                    block_y0,
+                                    block_height: block.height,
+                                    tier,
+                                    confidence,
+                                    ambiguous,
+                                });
+                            } else {
+                                orphaned_anchors.push(OrphanedAnchor {
+                                    id: entry.id,
+                                    quote: entry.anchor.quote.clone(),
+                                });
+                            }
+                        }
+                        AnchorClass::Orphaned => orphaned_anchors.push(OrphanedAnchor {
+                            id: entry.id,
+                            quote: entry.anchor.quote.clone(),
+                        }),
+                    }
+                }
+            }
+        }
+
         PipelineLayout {
             absorbed,
             gloss_layout,
             fold_layout,
-            placements: built.placements,
-            summaries: built.summaries,
+            placements,
+            summaries,
+            block_styles,
+            scrollbar_marks,
+            highlights,
+            orphaned_anchors,
         }
     }
 
@@ -132,7 +272,31 @@ impl PipelineState {
                 let res = self.fold.commit(&absorbed, &cfg.fold, fold_op, None);
                 (None, res.focus_block)
             }
-            PipelineOp::Batch { gloss, fold } => {
+            PipelineOp::Wear(wear_op) => {
+                self.wear.commit(wear_op);
+                (None, None)
+            }
+            PipelineOp::FoldToHighInterest {
+                threshold_bps,
+                margin_blocks,
+            } => {
+                let targets = self.wear.high_interest_targets(threshold_bps);
+                let gloss_layout = self.gloss.layout(blocks, &cfg.gloss);
+                let absorbed = absorb_block_spans(blocks, &gloss_layout);
+                let fold_op = FoldOp::AggregateTargets {
+                    targets,
+                    context_margin: margin_blocks,
+                    direction: FoldDirection::All,
+                    intensity_bps: Bps(10_000),
+                };
+                let res = self.fold.commit(&absorbed, &cfg.fold, fold_op, None);
+                (None, res.focus_block)
+            }
+            PipelineOp::Batch {
+                gloss,
+                fold,
+                wear,
+            } => {
                 let mut gloss_result = None;
                 if let Some(gloss_op) = gloss {
                     let res = self.gloss.commit(blocks, &cfg.gloss, gloss_op, None);
@@ -145,13 +309,17 @@ impl PipelineState {
                     let res = self.fold.commit(&absorbed, &cfg.fold, fold_op, None);
                     fold_focus_block = res.focus_block;
                 }
+                if let Some(wear_op) = wear {
+                    self.wear.commit(wear_op);
+                }
                 (gloss_result, fold_focus_block)
             }
         }
     }
 }
 
-/// Materialized composed layout with unified projection, hit-testing, and hover flips.
+/// Materialized composed layout with unified projection, hit-testing, Stage 2 wear
+/// visual styles, folded scrollbar marks, and provenance highlights.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PipelineLayout {
     pub(crate) absorbed: Vec<BlockSpan>,
@@ -159,6 +327,10 @@ pub struct PipelineLayout {
     pub(crate) fold_layout: FoldLayout,
     pub(crate) placements: Vec<ScreenGlossPlacement>,
     pub(crate) summaries: Vec<FoldSpineSummary>,
+    pub block_styles: Vec<BlockVisualStyle>,
+    pub scrollbar_marks: Vec<ScrollbarMark>,
+    pub highlights: Vec<ScreenAnchorHighlight>,
+    pub orphaned_anchors: Vec<OrphanedAnchor>,
 }
 
 impl PipelineLayout {
@@ -188,6 +360,43 @@ impl PipelineLayout {
     }
 
     #[inline]
+    pub fn spine_summaries(&self) -> &[FoldSpineSummary] {
+        &self.summaries
+    }
+
+    #[inline]
+    pub fn block_styles(&self) -> &[BlockVisualStyle] {
+        &self.block_styles
+    }
+
+    #[inline]
+    pub fn scrollbar_marks(&self) -> &[ScrollbarMark] {
+        &self.scrollbar_marks
+    }
+
+    #[inline]
+    pub fn highlights(&self) -> &[ScreenAnchorHighlight] {
+        &self.highlights
+    }
+
+    #[inline]
+    pub fn orphaned_anchors(&self) -> &[OrphanedAnchor] {
+        &self.orphaned_anchors
+    }
+
+    #[inline]
+    pub fn block_style(&self, block_index: usize) -> Option<BlockVisualStyle> {
+        self.block_styles.get(block_index).copied()
+    }
+
+    pub fn highlights_for_block(
+        &self,
+        block: BlockId,
+    ) -> impl Iterator<Item = &ScreenAnchorHighlight> + '_ {
+        self.highlights.iter().filter(move |h| h.block == block)
+    }
+
+    #[inline]
     pub fn total_screen_h(&self) -> SubPx {
         self.fold_layout.total_screen_h()
     }
@@ -196,6 +405,15 @@ impl PipelineLayout {
         for summary in &self.summaries {
             if summary.fold_id == fold_id {
                 return summary.folded_gloss_count;
+            }
+        }
+        0
+    }
+
+    pub fn folded_anchor_count(&self, fold_id: FoldId) -> u32 {
+        for summary in &self.summaries {
+            if summary.fold_id == fold_id {
+                return summary.folded_anchor_count;
             }
         }
         0

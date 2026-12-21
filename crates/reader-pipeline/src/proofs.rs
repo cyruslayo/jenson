@@ -1,15 +1,17 @@
 use alloc::vec::Vec;
-use core_units::{BPS_ONE, BaseY, BlockId, ExpandedY, GlossId, Millis, ScreenY, SubPx};
+use core_units::{BPS_ONE, BaseY, BlockId, Bps, ExpandedY, GlossId, Millis, ScreenY, SubPx};
 use doc_fold::{BlockSpan, FoldConfig, FoldOp, FoldState};
 use fluid_gloss::{
     BaseBlockSpan, GlossConfig, GlossOp, GlossState, GradientStage, PlacementPreference,
 };
+use read_wear::{HARD_MIN_OPACITY_BPS, WearConfig, WearOp};
 
 use crate::compose::{
-    MarginCandidate, MarginStacker, absorb_block_spans, sort_margin_candidates,
+    AnchorClass, MarginCandidate, MarginStacker, absorb_block_spans, classify_resolved_anchor,
+    sort_margin_candidates,
 };
 use crate::state::PipelineLayout;
-use crate::{PipelineConfig, PipelineHit, ScreenGlossPlacement};
+use crate::{PipelineConfig, PipelineHit, PipelineOp, PipelineState, ScreenGlossPlacement};
 
 fn instant_cfg() -> PipelineConfig {
     PipelineConfig {
@@ -24,6 +26,7 @@ fn instant_cfg() -> PipelineConfig {
             anim_duration: Millis(0),
             ..FoldConfig::default()
         },
+        ..PipelineConfig::default()
     }
 }
 
@@ -123,6 +126,10 @@ fn kani_composed_focus_body_roundtrip_exact() {
         fold_layout,
         placements: Vec::new(),
         summaries: Vec::new(),
+        block_styles: Vec::new(),
+        scrollbar_marks: Vec::new(),
+        highlights: Vec::new(),
+        orphaned_anchors: Vec::new(),
     };
 
     let y_off: u16 = kani::any();
@@ -254,4 +261,151 @@ fn kani_screen_margin_cards_non_overlapping() {
         }
         _ => panic!("expected Margin/Margin or Margin/DimOverlay placements"),
     }
+}
+
+fn account_anchor_class(class: AnchorClass) -> (u32, u32, u32, u32) {
+    // (active, folded_in_slot_0, folded_in_slot_1, orphaned)
+    match class {
+        AnchorClass::Active => (1, 0, 0, 0),
+        AnchorClass::Folded(0) => (0, 1, 0, 0),
+        AnchorClass::Folded(1) => (0, 0, 1, 0),
+        AnchorClass::Folded(_) => panic!("fold slot stays within two symbolic slots"),
+        AnchorClass::Orphaned => (0, 0, 0, 1),
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(3)]
+fn kani_anchor_partition_conservation() {
+    let resolved0: bool = kani::any();
+    let resolved1: bool = kani::any();
+    let is_folded0: bool = kani::any();
+    let is_folded1: bool = kani::any();
+    let slot0_raw: bool = kani::any();
+    let slot1_raw: bool = kani::any();
+    let slot0 = slot0_raw as usize;
+    let slot1 = slot1_raw as usize;
+
+    let classes = [
+        classify_resolved_anchor(resolved0, is_folded0, slot0),
+        classify_resolved_anchor(resolved1, is_folded1, slot1),
+    ];
+    let (a0, f00, f01, o0) = account_anchor_class(classes[0]);
+    let (a1, f10, f11, o1) = account_anchor_class(classes[1]);
+    let active = a0 + a1;
+    let folded = f00 + f01 + f10 + f11;
+    let orphaned = o0 + o1;
+    let total = 2u32;
+
+    assert_eq!(active + folded + orphaned, total);
+    assert_eq!(
+        active,
+        (resolved0 && !is_folded0) as u32 + (resolved1 && !is_folded1) as u32
+    );
+    assert_eq!(orphaned, (!resolved0) as u32 + (!resolved1) as u32);
+    assert_eq!(
+        folded,
+        (resolved0 && is_folded0) as u32 + (resolved1 && is_folded1) as u32
+    );
+
+    if resolved0 && is_folded0 {
+        assert!(!matches!(classes[0], AnchorClass::Active));
+        assert!(matches!(classes[0], AnchorClass::Folded(_)));
+    }
+    if resolved1 && is_folded1 {
+        assert!(!matches!(classes[1], AnchorClass::Active));
+        assert!(matches!(classes[1], AnchorClass::Folded(_)));
+    }
+    assert!(!matches!(classes[0], AnchorClass::Active) || !is_folded0);
+    assert!(!matches!(classes[1], AnchorClass::Active) || !is_folded1);
+
+    kani::cover!(
+        active > 0 && folded > 0 && orphaned > 0,
+        "reachable: active, folded, and orphaned partitions"
+    );
+    kani::cover!(folded == 2, "reachable: both folded");
+    kani::cover!(folded == 0 && orphaned == 2, "reachable: both orphaned");
+}
+
+#[kani::proof]
+#[kani::unwind(12)]
+fn kani_stage2_wear_preserves_screen_projection() {
+    let saliency_raw: u16 = kani::any();
+    let modulation_raw: u16 = kani::any();
+    let is_focused: bool = kani::any();
+    let y_off: u16 = kani::any();
+    kani::assume(y_off < 5_120);
+
+    let blocks = [
+        BaseBlockSpan::new(BlockId(0), BaseY(SubPx(0)), SubPx(512)),
+        BaseBlockSpan::new(BlockId(1), BaseY(SubPx(512)), SubPx(4_096)),
+        BaseBlockSpan::new(BlockId(2), BaseY(SubPx(4_608)), SubPx(512)),
+    ];
+    let wear_cfg = WearConfig {
+        fade_duration: Millis(0),
+        ..WearConfig::default()
+    };
+    let mut cfg = instant_cfg();
+    cfg.wear = wear_cfg;
+    let mut state = PipelineState::new(3, wear_cfg);
+    let before = state.layout(&blocks, &cfg);
+
+    let _ = state.commit(
+        &blocks,
+        &cfg,
+        PipelineOp::Wear(WearOp::SetSaliency {
+            block_index: 1,
+            saliency_bps: Bps(saliency_raw),
+        }),
+        None,
+    );
+    let _ = state.commit(
+        &blocks,
+        &cfg,
+        PipelineOp::Wear(WearOp::SetModulationStrength(Bps(modulation_raw))),
+        None,
+    );
+    let _ = state.commit(
+        &blocks,
+        &cfg,
+        PipelineOp::Wear(WearOp::SetFocus {
+            block_index: if is_focused { Some(1) } else { None },
+        }),
+        None,
+    );
+    let after = state.layout(&blocks, &cfg);
+
+    let y = BaseY(SubPx(y_off as i64));
+    assert_eq!(after.base_to_screen(y), before.base_to_screen(y));
+
+    let style0 = match after.block_style(0) {
+        Some(style) => style,
+        None => panic!("block 0 style must exist"),
+    };
+    let style1 = match after.block_style(1) {
+        Some(style) => style,
+        None => panic!("block 1 style must exist"),
+    };
+    let style2 = match after.block_style(2) {
+        Some(style) => style,
+        None => panic!("block 2 style must exist"),
+    };
+    assert!(style0.opacity_bps.0 >= HARD_MIN_OPACITY_BPS);
+    assert!(style1.opacity_bps.0 >= HARD_MIN_OPACITY_BPS);
+    assert!(style2.opacity_bps.0 >= HARD_MIN_OPACITY_BPS);
+    assert!(style0.opacity_bps.0 <= 10_000);
+    assert!(style1.opacity_bps.0 <= 10_000);
+    assert!(style2.opacity_bps.0 <= 10_000);
+    if is_focused {
+        assert_eq!(style1.opacity_bps.0, 10_000);
+    }
+
+    kani::cover!(
+        style1.opacity_bps.0 == HARD_MIN_OPACITY_BPS,
+        "reachable: hard legible floor"
+    );
+    kani::cover!(
+        style1.opacity_bps.0 == 10_000 && modulation_raw == 0,
+        "reachable: paper-quiet contrast"
+    );
 }

@@ -1,200 +1,217 @@
-# `crates/reader-pipeline` Specification (Stage 1: Composed `BaseY` $\rightarrow$ `ExpandedY` $\rightarrow$ `ScreenY`)
+# `crates/reader-pipeline` Specification (Stage 2: Unified Tier 1 Document Pipeline)
 
 > **Crate Tier:** Tier 1 (`#![no_std]`, `#![forbid(unsafe_code)]`, zero floats, zero Rune deps)
-> **Pipeline Stage:** Composes `fluid-gloss` (`BaseY` $\rightarrow$ `ExpandedY`) + `doc-fold` (`ExpandedY` $\rightarrow$ `ScreenY`) into a single cycle-free layout DAG
-> **Dependencies:** `core-units`, `fluid-gloss`, `doc-fold`
+> **Pipeline Stage:** Unifies all four Tier 1 primitives—`fluid-gloss` (`BaseY` $\rightarrow$ `ExpandedY`), `doc-fold` (`ExpandedY` $\rightarrow$ `ScreenY`), `read-wear` (GP-TSM opacity, patina, scrollbar marks, wear-driven folding), and `span-anchor` (resilient provenance resolution & `ScreenY` highlight projection)—into a single cycle-free DAG.
+> **Dependencies:** `core-units`, `fluid-gloss`, `doc-fold`, `read-wear`, `span-anchor`
 >
-> **Note for Coding Agent:** Verify exact public types, constructors, and helper signatures in `crates/core-units`, `crates/fluid-gloss`, and `crates/doc-fold` before implementing. Reuse existing types directly—never redefine coordinate newtypes or introduce `f32`/`f64`.
+> **Note for Coding Agent:** Stage 1 (`BaseY` $\rightarrow$ `ExpandedY` $\rightarrow$ `ScreenY`, absorbed anchor spans, `MarginStacker`, and its 3 Kani harnesses) is already implemented and verified on `main`. Extend `crates/reader-pipeline` additively without breaking any Stage 1 invariants or regressing `kani_composed_focus_body_roundtrip_exact`'s runtime. Reuse existing types from `core-units`, `fluid-gloss`, `doc-fold`, `read-wear`, and `span-anchor` directly.
 
-## 1. Core Purpose & Composition Architecture
+## 1. Core Purpose & Stage 2 Composition Architecture
 
-`reader-pipeline` is the single-pass geometric coordinator that composes **`fluid-gloss`** and **`doc-fold`** without layout cycles, orphaned cards, or index drift.
+Stage 2 completes the Tier 1 reading kernel and locks down the exact read-only data contract that Tier 2 (`doc-ingest`, `vault-store`) will feed into the reader.
 
-It enforces three core composition rules:
+It layers `read-wear` and `span-anchor` onto Stage 1's proven geometric spine without introducing layout cycles:
 
-1. **Absorbed Anchor Spans (`ExpandedY` $\rightarrow$ `doc-fold` Bridge):**
-   Each document block $k$ maps 1-to-1 to a single contiguous `doc_fold::BlockSpan` whose height absorbs any trailing `Interline` gloss attached to block $k$:
-   $$\text{span\_h}_k = \text{block\_h}_k + \text{trailing\_interline\_h}_k$$
-   - Preserves a strict 1-to-1 correspondence between document block indices and `doc-fold` indices.
-   - Opening or closing an interline gloss never shifts `FoldOp::CollapseRange` or `AggregateTargets` block indices.
-   - Folding across block $k$ automatically collapses its attached interline gloss with zero orphaned cards.
+```text
+BaseBlocks + RawBlockText + SpanAnchors
+   │
+   ├──► [span-anchor]   resolve_batch ──► ResolvedSpan (BlockId, byte_range) | Orphaned
+   │
+   ├──► [fluid-gloss]   BaseY ──────────► ExpandedY (interline + margin candidates)
+   │                                           │
+   │                                   (Absorbed Anchor Spans)
+   │                                           ▼
+   ├──► [doc-fold]      ExpandedY ──────► ScreenY (Focus bands + Fold spines)
+   │                                           │
+   │                                   (MarginStacker in ScreenY -> DimOverlay)
+   │                                           │
+   └──► [read-wear]     BlockId ────────► Per-block Opacity/Patina (Bps)
+                                               │
+                                               ├──► ScrollbarMarks projected in ScreenY
+                                               └──► high_interest_targets() ──► FoldOp::AggregateTargets
+```
 
-2. **Cycle-Free `ScreenY` Margin Re-Stacking:**
-   - Any margin card whose `anchor_block` sits inside a `Fold` segment (`current_bps > 0`) is suppressed from the margin lane and counted in that fold spine's `folded_gloss_count` summary—preventing detached cards from floating over compressed prose.
-   - Surviving `Focus`-band margin cards project their anchor `ExpandedY` $\rightarrow$ `ScreenY` via `doc-fold`, then run a deterministic greedy non-overlapping margin stacker in `ScreenY`.
-   - If folding pulls two distant `Focus`-band margin cards so close that `ScreenY` drift exceeds `cfg.gloss.max_margin_drift`, the overflowing card degrades **strictly in-place to `DimOverlay`** (zero `ExpandedY` height change) instead of bouncing back to `Interline`.
-   - This guarantees a single-pass DAG (`BaseY` $\rightarrow$ `ExpandedY` $\rightarrow$ `ScreenY` $\rightarrow$ `MarginStack(ScreenY)` $\rightarrow$ `DimOverlay`) with $O(N)$ termination and zero layout oscillation.
+### Four Stage 2 Invariants
 
-3. **Unified Projection, Hit-Testing, Scroll Anchoring & Virtual Clock:**
-   - Single `step(dt: Millis) -> bool` advances both `GlossState` and `FoldState` on one deterministic virtual clock.
-   - Single `commit(..., anchor_block: Option<BlockId>)` returns one `scroll_delta: SubPx` keeping the reader's gaze block stationary across simultaneous interline expansions and space folds.
-
----
+1. **Strict Geometric Orthogonality:** Neither `read-wear` nor `span-anchor` ever mutates `BaseY` or `ExpandedY` block heights. Every Stage 1 coordinate projection (`base_to_screen`, `screen_to_base`, `hit_margin`) remains bit-for-bit identical regardless of wear state, opacity modulation, or active highlights.
+2. **Screen-Space Scrollbar Projection:** `read-wear`'s scrollbar histogram marks project from the materialized `ScreenY` block spans (using `fold_layout`'s `total_screen_h`) so scrollbar wear ticks stay aligned with the *currently folded* document geometry.
+3. **Fold-Aware Provenance Highlights:** Resolved `SpanAnchor`s whose target `block` sits in a `Focus` segment project to a `ScreenAnchorHighlight` carrying the block's exact `ScreenY` band (`y0`, `height`) and UTF-8 `(byte_start, byte_end)`. Anchors whose target `block` sits inside an active `Fold` (`current_bps > 0`) are suppressed from the body lane and counted in that spine's `folded_anchor_count`. Anchors that fail `span-anchor`'s confidence floor surface in `orphaned_anchors` with their original `quote` preserved.
+4. **Unified Virtual Clock & Wear-Driven Folding:**
+   * `PipelineState::step(dt: Millis) -> bool` advances all three animated state machines non-short-circuiting: `gloss_anim | fold_anim | wear_anim`.
+   * `PipelineOp::FoldToHighInterest { threshold_bps }` queries `wear.high_interest_targets(threshold_bps)` and commits `doc_fold::FoldOp::AggregateTargets` in a single atomic operation, returning the unified stationary `scroll_delta`.
 
 ## 2. Domain Model & Fixed-Point Mathematics
 
-All layout math operates strictly in `i64` / `i128` fixed-point units from `core-units` (`SubPx`, `Bps`, `Millis`, `BaseY`, `ExpandedY`, `ScreenY`, `BlockId`, `FoldId`, `GlossId`).
+All coordinates, opacities, wear levels, and confidence scores operate strictly in `core-units` fixed-point types (`SubPx`, `Bps`, `Millis`, `BaseY`, `ExpandedY`, `ScreenY`, `BlockId`, `FoldId`, `GlossId`).
 
-### 2.1 Absorbed Block-Span Construction
-
-Given base blocks `blocks: &[BaseBlockSpan]` and a `GlossLayout` produced by `fluid_gloss::GlossState::layout(blocks, &cfg.gloss)`:
-
-- For each block index $k \in [0, N)$:
-  - `y0_k = gloss_layout.expanded_blocks[k].y0` (`ExpandedY`).
-  - Let $\Delta_k$ be the total animated height of all `Interline` glosses anchored at block $k$ (equivalently, for $k + 1 < N$, `gloss_layout.expanded_blocks[k + 1].y0 - (y0_k + blocks[k].height)`, and for $k = N - 1$, `gloss_layout.total_expanded_h - (y0_k + blocks[k].height)`).
-  - Absorbed span height: `span_h_k = blocks[k].height + Delta_k`.
-  - Contiguity invariant: `y0_k + span_h_k == y0_{k+1}` for all $k + 1 < N$, and `y0_{N-1} + span_h_{N-1} == gloss_layout.total_expanded_h`.
-
-These absorbed `doc_fold::BlockSpan`s are passed directly into `FoldState::layout(&absorbed_spans, &cfg.fold)`.
-
-### 2.2 Post-Fold Margin Lane & `DimOverlay` Degradation
-
-Let `fold_layout` be the materialized `FoldLayout`.
-
-1. **Folded-Anchor Suppression:**
-   - Determine for each block $k$ whether it belongs to a `SegmentKind::Focus` or a `SegmentKind::Fold { id, current_bps, .. }` with `current_bps > 0`.
-   - For each active margin-placed card from `gloss_layout`:
-     - If its `anchor_block` is inside an active `Fold` (`current_bps > 0`), increment `folded_gloss_count` on that fold spine and omit the card from the margin lane.
-     - Otherwise, project its anchor `ideal_screen_y = fold_layout.expanded_to_screen(gloss_layout.expanded_blocks[anchor_block].y0)`.
-
-2. **Greedy `ScreenY` Margin Stacker:**
-   - Sort surviving margin cards deterministically by `(ideal_screen_y, anchor_block, gloss_id)`.
-   - Track `cursor_y: ScreenY` (initially `ScreenY(0)` or `i64::MIN` before the first placed card).
-   - For each card with animated height $h$:
-     - `slot_y = if first { ideal_screen_y } else { max(ideal_screen_y, cursor_y) }`.
-     - If `slot_y - ideal_screen_y <= cfg.gloss.max_margin_drift`:
-       - Emit `ScreenGlossPlacement::Margin { id, anchor_block, y0: slot_y, height: h }`.
-       - Set `cursor_y = slot_y + h + cfg.gloss.margin_gap`.
-     - Else:
-       - Emit `ScreenGlossPlacement::DimOverlay { id, anchor_block, anchor_y0: ideal_screen_y, height: h }` (does **not** advance `cursor_y` and does **not** alter `ExpandedY`).
-
-3. **Interline & Pre-Existing Overlay Cards:**
-   - `Interline` cards whose `anchor_block` is in a `Focus` segment project directly via `fold_layout.expanded_to_screen(card.y0)` with exact 1:1 height (`card.height`).
-   - `Interline` cards whose `anchor_block` is inside an active `Fold` (`current_bps > 0`) are suppressed from normal rendering and counted in that fold spine's `folded_gloss_count`.
-   - Pre-existing `DimOverlay` cards from `gloss_layout` (e.g., `ForceOverlay`) project their `anchor_y0` to `ScreenY` if in a `Focus` segment, or suppress if their anchor is folded.
-
-### 2.3 Composed Forward & Reverse Coordinate Projection
-
-- **Forward (`base_to_screen(&self, y: BaseY) -> ScreenY`):**
-  $$\text{screen\_y} = \text{fold\_layout.expanded\_to\_screen}\big(\text{gloss\_layout.base\_to\_expanded}(y)\big)$$
-- **Reverse (`screen_to_base(&self, y: ScreenY) -> PipelineHit`):**
-  1. Query `fold_layout.screen_to_expanded(y)`:
-     - `HitResult::OutOfBounds` $\rightarrow$ `PipelineHit::OutOfBounds`.
-     - `HitResult::Fold { id, page_index, total_pages, doc_y }` $\rightarrow$ `PipelineHit::FoldSpine { fold_id: id, page_index, total_pages, expanded_y: doc_y, folded_gloss_count }`.
-     - `HitResult::Focus { doc_y, .. }` $\rightarrow$ query `gloss_layout.expanded_to_base(doc_y)`:
-       - `GlossHit::Block { block_index, base_y }` $\rightarrow$ `PipelineHit::BlockBody { block_index, base_y }`.
-       - `GlossHit::InterlineGloss { id, anchor_block, local_y }` $\rightarrow$ `PipelineHit::InterlineGloss { gloss_id: id, anchor_block, local_y }`.
-       - `GlossHit::OutOfBounds` $\rightarrow$ `PipelineHit::OutOfBounds`.
-- **Margin Hit (`hit_margin(&self, y: ScreenY) -> Option<GlossId>`):**
-  - Checks placed `ScreenGlossPlacement::Margin` cards for `y0 <= y < y0 + height`.
-
----
-
-## 3. Narrow-Waist Rust API Contract
+### 2.1 Unified Configuration
 
 ```rust
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct PipelineConfig {
     pub gloss: fluid_gloss::GlossConfig,
     pub fold: doc_fold::FoldConfig,
+    pub wear: read_wear::WearConfig,
+    pub anchor: span_anchor::AnchorConfig,
+    /// Scrollbar overview track height in SubPx (0 disables scrollbar mark emission).
+    pub scrollbar_track_height: SubPx,
+    /// Minimum visible height of a scrollbar wear mark in SubPx.
+    pub scrollbar_min_mark_height: SubPx,
 }
+```
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PipelineOp {
-    Gloss(fluid_gloss::GlossOp),
-    Fold(doc_fold::FoldOp),
-    /// Atomic batch (e.g., open a gloss and fold intervening context in one commit).
-    Batch {
-        gloss: Option<fluid_gloss::GlossOp>,
-        fold: Option<doc_fold::FoldOp>,
-    },
-}
+### 2.2 Screen-Space Scrollbar Mark Projection
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum ScreenGlossPlacement {
-    Margin { id: GlossId, anchor_block: usize, y0: ScreenY, height: SubPx },
-    Interline { id: GlossId, anchor_block: usize, y0: ScreenY, height: SubPx },
-    DimOverlay { id: GlossId, anchor_block: usize, anchor_y0: ScreenY, height: SubPx },
-}
+For each block $k \in [0, N)$:
 
+* Compute its projected screen span `(screen_y0_k, screen_h_k)` directly from `fold_layout` (for `Focus` blocks, exact 1:1 `block_h_k`; for blocks inside a `Fold` segment, their proportional compressed slice inside the fold spine).
+* Pass these `ScreenY` spans, `total_doc_h = fold_layout.total_screen_h`, `cfg.scrollbar_track_height`, and `cfg.scrollbar_min_mark_height` into `wear.scrollbar_marks(...)`.
+* **Bounds Invariant:** Every emitted `ScrollbarMark` satisfies $0 \le y_0$ and $y_0 + h \le \text{cfg.scrollbar\_track\_height}$.
+
+### 2.3 Anchor Resolution & Fold-Aware Highlight Projection
+
+Given caller-supplied `doc_texts: &[&str]` (`doc_texts.len() == blocks.len()`) and `anchors: &[AnchorEntry]` (where `AnchorEntry { id: AnchorId, anchor: SpanAnchor }`):
+
+1. Resolve each entry via `span_anchor::resolve_anchor(doc_texts, &entry.anchor, &cfg.anchor)`.
+2. Partition results deterministically:
+   * **`AnchorResolution::Orphaned`:** Emit `OrphanedAnchor { id: entry.id, quote: entry.anchor.quote.clone() }`.
+   * **`AnchorResolution::Resolved { span, tier, confidence, ambiguous }`:**
+     * Check whether `span.block.0` belongs to a `Focus` segment or an active `Fold` segment (`current_bps > 0`).
+     * If inside an active `Fold`: increment `folded_anchor_count` on that fold spine's `FoldSpineSummary` and omit from active body highlights.
+     * If in a `Focus` segment: project `block_screen_y0 = fold_layout.expanded_to_screen(gloss_layout.expanded_blocks[span.block.0].y0)` and emit:
+       ```rust
+       ScreenAnchorHighlight {
+           id: entry.id,
+           block: span.block,
+           byte_start: span.byte_start,
+           byte_end: span.byte_end,
+           block_y0: block_screen_y0,
+           block_height: blocks[span.block.0].height,
+           tier,
+           confidence,
+           ambiguous,
+       }
+       ```
+
+### 2.4 Extended `FoldSpineSummary`
+
+Stage 1's `FoldSpineSummary` gains `folded_anchor_count: u32` alongside `folded_gloss_count: u32`:
+
+```rust
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct FoldSpineSummary {
     pub fold_id: FoldId,
     pub folded_gloss_count: u32,
-}
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum PipelineHit {
-    BlockBody { block_index: usize, base_y: BaseY },
-    InterlineGloss { gloss_id: GlossId, anchor_block: usize, local_y: SubPx },
-    FoldSpine {
-        fold_id: FoldId,
-        page_index: u32,
-        total_pages: u32,
-        expanded_y: ExpandedY,
-        folded_gloss_count: u32,
-    },
-    OutOfBounds,
+    pub folded_anchor_count: u32,
 }
 ```
 
-### Mandatory Methods on `PipelineState` & `PipelineLayout`
+**Conservation Invariant:**
+$$\sum_{\text{spines}} \text{folded\_anchor\_count} + |\text{active\_highlights}| + |\text{orphaned\_anchors}| = |\text{input\_anchors}|$$
 
-- `PipelineState::new() -> Self` / `with_capacity(gloss_cap: usize, fold_cap: usize) -> Self`
-- `PipelineState::preview(&self, blocks: &[BaseBlockSpan], cfg: &PipelineConfig, op: &PipelineOp) -> PipelineLayout` — Pure non-mutating feedforward preview.
-- `PipelineState::commit(&mut self, blocks: &[BaseBlockSpan], cfg: &PipelineConfig, op: PipelineOp, anchor_block: Option<BlockId>) -> PipelineCommitResult` — Mutates `gloss` and/or `fold`, computes `scroll_delta: SubPx` from `after_screen_y(anchor) - before_screen_y(anchor)`, and returns any gloss depth-limit or fold metadata.
-- `PipelineState::step(&mut self, dt: Millis) -> bool` — Ticks both `gloss.step(dt)` and `fold.step(dt)` (non-short-circuiting `g_active | f_active` so both always advance!).
-- `PipelineState::layout(&self, blocks: &[BaseBlockSpan], cfg: &PipelineConfig) -> PipelineLayout`
-- `PipelineLayout::base_to_screen(&self, y: BaseY) -> ScreenY`
-- `PipelineLayout::screen_to_base(&self, y: ScreenY) -> PipelineHit`
-- `PipelineLayout::hit_margin(&self, y: ScreenY) -> Option<GlossId>`
-- `PipelineLayout::hover_flip(&self, y: ScreenY) -> Option<doc_fold::FlipPreview>`
+## 3. Narrow-Waist Rust API Contract
 
----
+### 3.1 New & Extended Types
+
+```rust
+/// Stable caller-assigned identifier for a saved provenance anchor.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AnchorId(pub u32);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnchorEntry {
+    pub id: AnchorId,
+    pub anchor: span_anchor::SpanAnchor,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ScreenAnchorHighlight {
+    pub id: AnchorId,
+    pub block: BlockId,
+    pub byte_start: u32,
+    pub byte_end: u32,
+    pub block_y0: ScreenY,
+    pub block_height: SubPx,
+    pub tier: span_anchor::ResolutionTier,
+    pub confidence: Bps,
+    pub ambiguous: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OrphanedAnchor {
+    pub id: AnchorId,
+    pub quote: alloc::string::String,
+}
+```
+
+### 3.2 Extended `PipelineOp`
+
+```rust
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PipelineOp {
+    Gloss(fluid_gloss::GlossOp),
+    Fold(doc_fold::FoldOp),
+    Wear(read_wear::WearOp),
+    /// Fold away all blocks below `threshold_bps` interest (max of saliency, read wear, edit wear).
+    FoldToHighInterest {
+        threshold_bps: Bps,
+        margin_blocks: usize,
+    },
+    /// Atomic batch across gloss, fold, and wear in a single commit.
+    Batch {
+        gloss: Option<fluid_gloss::GlossOp>,
+        fold: Option<doc_fold::FoldOp>,
+        wear: Option<read_wear::WearOp>,
+    },
+}
+```
+
+### 3.3 Extended `PipelineState` & `PipelineLayout` Methods
+
+* `PipelineState::new(block_count: usize, wear_cfg: read_wear::WearConfig) -> Self` (keep a Stage 1 compatibility helper or update call sites cleanly).
+* `PipelineState::step(&mut self, dt: Millis) -> bool` — Non-short-circuiting `g_anim | f_anim | w_anim`.
+* `PipelineState::layout_with_anchors(&self, blocks: &[BaseBlockSpan], doc_texts: &[&str], anchors: &[AnchorEntry], cfg: &PipelineConfig) -> PipelineLayout` — Materializes Stage 1 geometry + `block_styles: Vec<BlockVisualStyle>` + `scrollbar_marks: Vec<ScrollbarMark>` + `highlights: Vec<ScreenAnchorHighlight>` + `orphaned_anchors: Vec<OrphanedAnchor>` + updated `spine_summaries`.
+* `PipelineState::layout(&self, blocks: &[BaseBlockSpan], cfg: &PipelineConfig) -> PipelineLayout` — Convenience wrapper passing empty `doc_texts`/`anchors` (preserves Stage 1 ergonomics).
+* `PipelineLayout::block_style(&self, block_index: usize) -> Option<read_wear::BlockVisualStyle>`
+* `PipelineLayout::highlights_for_block(&self, block: BlockId) -> impl Iterator<Item = &ScreenAnchorHighlight>`
 
 ## 4. Formal Verification & Property-Test Contract
 
 Follow `AGENTS.md`'s proven **Kani vs. `bolero` split**:
 
-- **Kani** proves contiguous absorbed-span construction, exact composed Focus body bijection, and post-fold `ScreenY` margin non-overlap/degradation. Use **in-place compaction**, `with_capacity(N)`, tight `#[kani::unwind(...)]`, and loop-free `match` post-checks. Keep the core checked inputs (`BaseY` query, card heights) `kani::any()` symbolic; do **not** write double-call symbolic division harnesses in Kani.
-- **`bolero`** proves global `BaseY` $\rightarrow$ `ScreenY` monotonicity, full-domain Focus body bijection, folded-anchor gloss suppression, post-fold margin separation, stationary `scroll_delta` stability, preview purity, and unified animation convergence.
+* Keep all **3 Stage 1 Kani harnesses** intact and passing.
+* Add **2 new fast Stage 2 Kani harnesses** (target `< 15s` each) using streaming/stateless helpers over small stack arrays `[T; N]` with genuinely `kani::any()` symbolic inputs (no hardcoded template switches, no double-call symbolic division).
+* Cover full multi-primitive interactions in **`bolero`**.
 
-### Required `bolero` Property Tests
+### Required New `bolero` Property Tests (Stage 2)
 
-1. **Absorbed-Span Contiguity:** For any valid `blocks` and arbitrary `GlossOp`s, absorbed `BlockSpan`s are contiguous (`y0_k + h_k == y0_{k+1}`), non-negative, and `len() == blocks.len()`.
-2. **Global Monotonicity (`BaseY` $\rightarrow$ `ScreenY`):** For all $y_1 \le y_2$ in `[0, total_base_h]`, `base_to_screen(y1) <= base_to_screen(y2)`.
-3. **Exact Composed Focus Bijection:** For every $y$ inside a base block $k$ that sits in a `Focus` segment, `screen_to_base(base_to_screen(y))` returns `PipelineHit::BlockBody { block_index: k, base_y }` with `base_y == y`.
-4. **Folded-Anchor Gloss Suppression:** No `ScreenGlossPlacement` ever has an `anchor_block` belonging to a `Fold` segment with `current_bps > 0`, and the sum of `folded_gloss_count` across fold spines equals the number of suppressed active glosses.
-5. **Post-Fold Margin Separation:** For all placed `ScreenGlossPlacement::Margin` cards sorted by `y0`, `card[i].y0 + card[i].height + cfg.gloss.margin_gap <= card[i + 1].y0` and `card[i].y0 - ideal_screen_y <= cfg.gloss.max_margin_drift`.
-6. **Stationary `scroll_delta` Anchor Stability:** After `commit(..., Some(anchor_block))` (when `anchor_block` remains in a `Focus` segment), `before_screen_y + scroll_delta == after_screen_y`.
-7. **Preview Purity & Unified Convergence:** `preview()` leaves `PipelineState` bit-for-bit identical; repeated `step(dt)` converges both `gloss` and `fold` and returns `false` once both settle.
+1. **Geometric Orthogonality of `read-wear`:** Applying arbitrary `WearOp` sequences (`SetSaliency`, `RecordDwell`, `RecordEdit`, `SetFocus`, `SetModulationStrength`) leaves `base_to_screen(y)` and `screen_to_base(y)` bit-for-bit identical for every coordinate.
+2. **Anchor Partition Conservation:** For any document, arbitrary folds, and arbitrary anchor list, `sum(spine.folded_anchor_count) + highlights.len() + orphaned_anchors.len() == anchors.len()`, and no `ScreenAnchorHighlight` ever targets a block inside an active `Fold` (`current_bps > 0`).
+3. **Legible Floor Under Composition:** Across arbitrary `GlossOp`, `FoldOp`, and `WearOp` sequences, every `BlockVisualStyle::opacity_bps` satisfies `HARD_MIN_OPACITY_BPS <= opacity_bps <= 10_000`.
+4. **Screen-Space Scrollbar Bounds:** Across arbitrary folds and wear states, every `ScrollbarMark` satisfies `0 <= y0` and `y0 + height <= cfg.scrollbar_track_height`.
+5. **Wear-Driven `FoldToHighInterest` Target Preservation:** After `PipelineOp::FoldToHighInterest { threshold_bps, margin_blocks }`, every block $k$ with `max(saliency, read_wear, edit_wear) >= threshold_bps` sits in a `Focus` segment (never folded away).
+6. **Three-Way Non-Short-Circuiting `step(dt)`:** When gloss, fold, and wear are all animating simultaneously, repeated `step(dt)` converges all three to settled state and returns `false` once all three finish.
 
-### Required `#[kani::proof]` Harnesses (Target `< 30s` each)
+### Required New `#[kani::proof]` Harnesses (Target `< 15s` each)
 
-1. **`kani_absorbed_spans_contiguous`:** Symbolic block heights + interline gloss height $\rightarrow$ proves absorbed `BlockSpan`s are strictly contiguous, non-overflowing, and sum to `total_expanded_h`.
-2. **`kani_composed_focus_body_roundtrip_exact`:** Grounded 3-block geometry with 1 active interline gloss + 1 active fold, symbolic query `y: BaseY` in a Focus block $\rightarrow$ proves `screen_to_base(base_to_screen(y)) == BlockBody { base_y: y }`.
-3. **`kani_screen_margin_cards_non_overlapping`:** Two active margin cards anchored above and below a collapsed fold with symbolic card heights `c0, c1` $\rightarrow$ proves surviving `ScreenY` margin cards are strictly non-overlapping (`y0_a + h_a + gap <= y0_b`) or the second cleanly degrades to `DimOverlay`.
-
----
+1. **`kani_anchor_partition_conservation`:** Pure streaming partition helper `classify_resolved_anchor(is_resolved: bool, is_folded: bool, fold_slot: usize)` over 2 symbolic anchor outcomes (`kani::any::<bool>()` for resolved/folded states) $\rightarrow$ proves exact conservation `active + folded + orphaned == total` and zero active highlights on folded blocks, with loop-free post-checks.
+2. **`kani_stage2_wear_preserves_screen_projection`:** Grounded 3-block geometry with symbolic `saliency_raw: u16`, `modulation_raw: u16`, `is_focused: bool`, and symbolic query `y: BaseY` $\rightarrow$ proves applying `WearOp` leaves `base_to_screen(y)` identical while keeping `opacity_bps >= HARD_MIN_OPACITY_BPS`.
 
 ## 5. Out-of-Scope Guardrails
 
-`crates/reader-pipeline` (Stage 1) MUST NEVER:
+`crates/reader-pipeline` (Stage 2) MUST NEVER:
 
-- Import `std`, `rune`, any float (`f32`/`f64`), or any font/text-shaping crate.
-- Re-run `fluid-gloss` after `doc-fold` (no layout feedback loops—`ScreenY` margin overflow degrades to `DimOverlay`, never back to `Interline`).
-- Depend on `read-wear` or `span-anchor` yet (those plug in cleanly in Stage 2).
+* Import `std`, `rune`, any float (`f32`/`f64`), or any I/O / persistence crate.
+* Mutate `BaseY` or `ExpandedY` heights from `read-wear` or `span-anchor`.
+* Perform PDF parsing, SQLite persistence, or Tantivy indexing (belongs to Tier 2 `crates-io`).
 
----
+## 6. Upgraded Rune `--scene pipeline` Verification Rubric
 
-## 6. Rune `--scene pipeline` Verification Rubric
+Upgrade `apps/reader/src/scenes/pipeline.rs` (keeping `pipe_01`–`pipe_05` passing) and add **3 Stage 2 integrated captures** (`pipe_06`–`pipe_08`) exercising all four Tier 1 crates together on `verification/fixtures/pipeline_fixture.md` (with pre-annotated GP-TSM saliency tiers and 3 saved `SpanAnchor` highlights):
 
-Add `apps/reader/src/scenes/pipeline.rs` (registered as `"pipeline"` in `apps/reader/src/scenes/mod.rs`) using a ~25-block scientific-paper fixture (`verification/fixtures/pipeline_fixture.md`) with scoped symbol definitions and multi-section prose. Verify with `cargo run -p reader -- --scene pipeline ...`:
-
-| Scenario / State | Capture Command / Flags | Visual & `--tree` Acceptance Checks |
+| Scenario / State | Capture / Trigger | Visual & `--tree` Acceptance Checks |
 | :--- | :--- | :--- |
-| **1. Quiet Baseline** | `--snap target/snaps/pipe_01_quiet.png --tree target/snaps/pipe_01_quiet.tree.json --at 0.0` | Clean 1:1 prose; zero fold spines, zero open gloss cards. |
-| **2. Interline Above Deep Fold** | Open interline gloss on block 2 + fold blocks `4..=20` (`--snap ...pipe_02_interline_fold.png`) | Block 2's interline card sits 1:1 immediately above block 3 and the fold spine with `0 px` seam overlap; blocks 21..24 sit cleanly below the spine. |
-| **3. Post-Fold Margin Collision Resolution** | Open margin cards on block 2 and block 21, then fold `4..=20` (`--snap ...pipe_03_margin_fold.png`) | Both cards project to `ScreenY` and stack cleanly with `>= margin_gap` separation (or second degrades cleanly to `DimOverlay` when drift exceeds threshold); zero overlap in `--tree`. |
-| **4. Fold Over Active Gloss** | Open gloss on block 10, then fold `4..=20` (`--snap ...pipe_04_suppressed.png`) | Block 10's gloss card is absent from `--tree`; fold spine displays `folded_gloss_count` badge (`1 gloss hidden`). |
-| **5. Simultaneous Gloss + Fold Animation Strip** | `--strip target/snaps/pipe_05_anim.png --frames 6 --fps 30` | Smooth simultaneous interline opening + fold compression across frames with anchor block stationary and zero clipped text. |
+| **1–5. Stage 1 Regression Captures** | `pipe_01_quiet` .. `pipe_05_anim` | All 5 Stage 1 captures remain clean with zero regressions. |
+| **6. Unified Active Reading** | `pipe_06_unified.png` / `.tree.json` | GP-TSM modulation active ($\ge 35\%$ floor) + dwell/edit scrollbar marks aligned to folded `ScreenY` + open interline gloss + active `SpanAnchor` highlight on a `Focus` block + `0 px` layout shift from wear. |
+| **7. Wear-Driven `FoldToHighInterest`** | `pipe_07_wear_fold.png` / `.tree.json` | Triggering `FoldToHighInterest` collapses low-interest blocks into fold spines while keeping high-saliency/worn blocks in 1:1 `Focus` bands; fold spine displays both `folded_gloss_count` and `folded_anchor_count` badges when applicable. |
+| **8. Edit-Resilient Anchor & Orphan Preservation** | `pipe_08_anchor_drift.png` / `.tree.json` | Simulate a live block edit (typo + whitespace reflow on one anchored block; deletion of another anchored block's sentence): surviving anchor stays highlighted via `NormalizedMatch`/`FuzzyContextMatch` with confidence badge, while deleted anchor surfaces cleanly in an `Orphaned Excerpts` panel without panicking or hijacking another block. |

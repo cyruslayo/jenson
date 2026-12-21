@@ -96,7 +96,7 @@ fn nonneg(value: SubPx) -> SubPx {
     if value.0 < 0 { SubPx(0) } else { value }
 }
 
-fn active_fold_for_block(fold_layout: &FoldLayout, block_index: usize) -> Option<FoldId> {
+pub(crate) fn active_fold_for_block(fold_layout: &FoldLayout, block_index: usize) -> Option<FoldId> {
     for seg in fold_layout.segments() {
         match seg.kind {
             SegmentKind::Focus {
@@ -121,6 +121,101 @@ fn active_fold_for_block(fold_layout: &FoldLayout, block_index: usize) -> Option
         }
     }
     None
+}
+
+/// Classification of a single candidate anchor for the fold-aware partition.
+///
+/// Shared by production layout projection and the Kani partition-conservation proof.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AnchorClass {
+    Active,
+    Folded(usize),
+    Orphaned,
+}
+
+/// Pure streaming partition classifier for one anchor outcome.
+///
+/// `is_resolved` selects between resolved and orphaned outcomes; a resolved anchor is
+/// `Folded(fold_slot)` when its target block sits inside an active fold, otherwise it
+/// becomes an `Active` body highlight.
+#[inline]
+pub(crate) fn classify_resolved_anchor(
+    is_resolved: bool,
+    is_folded: bool,
+    fold_slot: usize,
+) -> AnchorClass {
+    if !is_resolved {
+        AnchorClass::Orphaned
+    } else if is_folded {
+        AnchorClass::Folded(fold_slot)
+    } else {
+        AnchorClass::Active
+    }
+}
+
+pub(crate) fn fold_summary_slot(
+    summaries: &[FoldSpineSummary],
+    fold_id: FoldId,
+) -> Option<usize> {
+    let mut i = 0usize;
+    while i < summaries.len() {
+        if summaries[i].fold_id == fold_id {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Project every absorbed block into its folded ScreenY span `(y0, height)`.
+///
+/// Focus segments map 1:1 from ExpandedY; Fold segments give each contained block
+/// its proportional compressed slice inside the fold spine.
+pub(crate) fn block_screen_spans(
+    fold_layout: &FoldLayout,
+    absorbed: &[BlockSpan],
+) -> Vec<(SubPx, SubPx)> {
+    let n = absorbed.len();
+    let mut spans = alloc::vec![(SubPx(0), SubPx(0)); n];
+    if n == 0 {
+        return spans;
+    }
+    for seg in fold_layout.segments() {
+        let (start_block, end_block, is_fold) = match seg.kind {
+            SegmentKind::Focus {
+                start_block,
+                end_block,
+            } => (start_block, end_block, false),
+            SegmentKind::Fold {
+                start_block,
+                end_block,
+                ..
+            } => (start_block, end_block, true),
+        };
+        let raw_doc_h = seg.doc_y1.0.0.saturating_sub(seg.doc_y0.0.0).max(0);
+        let end = end_block.min(n.saturating_sub(1));
+        let mut k = start_block;
+        while k <= end && k < n {
+            let block = absorbed[k];
+            let local_offset = block.y0.0.0.saturating_sub(seg.doc_y0.0.0).max(0);
+            let block_h = block.height.0.max(0);
+            if raw_doc_h <= 0 || seg.screen_h.0 <= 0 {
+                spans[k] = (seg.screen_y0.0, SubPx(0));
+            } else if !is_fold {
+                let y0 = seg.screen_y0.0.0.saturating_add(local_offset);
+                spans[k] = (SubPx(y0), SubPx(block_h));
+            } else {
+                let scaled_y =
+                    ((local_offset as i128) * (seg.screen_h.0 as i128)) / (raw_doc_h as i128);
+                let scaled_h =
+                    ((block_h as i128) * (seg.screen_h.0 as i128)) / (raw_doc_h as i128);
+                let y0 = seg.screen_y0.0.0.saturating_add(scaled_y as i64);
+                spans[k] = (SubPx(y0), SubPx(scaled_h as i64));
+            }
+            k += 1;
+        }
+    }
+    spans
 }
 
 fn bump_folded(summaries: &mut [FoldSpineSummary], fold_id: FoldId) {
@@ -165,6 +260,7 @@ pub(crate) fn build_screen_placements(
             summaries.push(FoldSpineSummary {
                 fold_id: id,
                 folded_gloss_count: 0,
+                folded_anchor_count: 0,
             });
         }
     }
