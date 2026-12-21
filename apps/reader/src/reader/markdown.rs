@@ -14,7 +14,7 @@ pub enum BlockKind {
     Heading(u8),
     Paragraph,
     Quote,
-    ListItem { ordered: bool },
+    ListItem { ordered: bool, marker: String },
     Code,
 }
 
@@ -57,7 +57,11 @@ impl InlineBuilder {
         }
     }
 
-    fn push_text(&mut self, text: &str, style: InlineStyle) {
+    fn last_char(&self) -> Option<char> {
+        self.plain.chars().next_back()
+    }
+
+    fn push_raw(&mut self, text: &str, style: InlineStyle) {
         if text.is_empty() {
             return;
         }
@@ -75,21 +79,143 @@ impl InlineBuilder {
             if style.code {
                 span = span
                     .mono()
-                    .size((self.base_size * 0.9).max(12.0))
-                    .bg(code_bg(), 3.0);
+                    .size((self.base_size * 0.86).clamp(12.0, 28.0))
+                    .bg(code_bg(), 2.5);
             }
             self.spans.push(span);
         }
+    }
+
+    fn flush_chunk(&mut self, buf: &mut String, style: InlineStyle) {
+        if !buf.is_empty() {
+            let chunk = std::mem::take(buf);
+            self.push_raw(&chunk, style);
+        }
+    }
+
+    /// Replaces the whitespace before an inline citation with a non-breaking space so `[1]`
+    /// never orphans at the start of a line.
+    fn glue_citation(&mut self) {
+        let Some(last) = self.last_char() else {
+            return;
+        };
+        if last == '\u{00A0}' || last == '[' {
+            return;
+        }
+        if last.is_whitespace() {
+            let old_len = self.plain.len();
+            let last_len = last.len_utf8();
+            self.plain.truncate(old_len - last_len);
+            self.plain.push('\u{00A0}');
+            let new_len = self.plain.len() as u32;
+            for span in &mut self.spans {
+                if span.end as usize == old_len {
+                    span.end = new_len;
+                }
+            }
+        } else {
+            self.plain.push('\u{00A0}');
+        }
+    }
+
+    /// Appends prose with deterministic micro-typography: curly quotes/apostrophes, en/em dashes,
+    /// ellipses, and non-breaking citation glue. Inline code bypasses this via `push_raw`.
+    fn push_prose(&mut self, text: &str, style: InlineStyle) {
+        if text.is_empty() {
+            return;
+        }
+        let mut buf = String::new();
+        let mut i = 0usize;
+        while i < text.len() {
+            let rest = &text[i..];
+            let ch = rest.chars().next().unwrap_or('\0');
+
+            if ch == '['
+                && let Some(len) = citation_len(rest)
+            {
+                self.flush_chunk(&mut buf, style);
+                self.glue_citation();
+                self.push_raw(&rest[..len], style);
+                i += len;
+                continue;
+            }
+
+            if rest.starts_with("---") {
+                buf.push('—');
+                i += 3;
+                continue;
+            }
+            if rest.starts_with("--") {
+                buf.push('–');
+                i += 2;
+                continue;
+            }
+            if rest.starts_with("...") {
+                buf.push('…');
+                i += 3;
+                continue;
+            }
+
+            let prev = buf.chars().next_back().or_else(|| self.last_char());
+            let next = rest[ch.len_utf8()..].chars().next();
+
+            match ch {
+                '"' => {
+                    let open = prev.is_none_or(|c| {
+                        c.is_whitespace()
+                            || matches!(c, '(' | '[' | '{' | '—' | '–' | '“' | '‘')
+                    });
+                    buf.push(if open { '“' } else { '”' });
+                    i += 1;
+                }
+                '\'' => {
+                    let prev_alnum = prev.is_some_and(|c| c.is_alphanumeric());
+                    let next_alnum = next.is_some_and(|c| c.is_alphanumeric());
+                    let open_ctx = prev.is_none_or(|c| {
+                        c.is_whitespace() || matches!(c, '(' | '[' | '{' | '—' | '–')
+                    });
+                    let out = if prev_alnum && next_alnum {
+                        '’'
+                    } else if open_ctx {
+                        if next.is_some_and(|c| c.is_ascii_digit()) {
+                            '’'
+                        } else {
+                            '‘'
+                        }
+                    } else {
+                        '’'
+                    };
+                    buf.push(out);
+                    i += 1;
+                }
+                _ => {
+                    buf.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+        }
+        self.flush_chunk(&mut buf, style);
+    }
+}
+
+fn citation_len(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.first() != Some(&b'[') {
+        return None;
+    }
+    let mut j = 1usize;
+    while j < bytes.len() && bytes[j].is_ascii_digit() {
+        j += 1;
+    }
+    if j > 1 && bytes.get(j) == Some(&b']') {
+        Some(j + 1)
+    } else {
+        None
     }
 }
 
 fn is_ascii_punctuation(c: char) -> bool {
     c.is_ascii_punctuation()
-}
-
-fn push_literal_char(b: &mut InlineBuilder, ch: char, style: InlineStyle) {
-    let mut buf = [0u8; 4];
-    b.push_text(ch.encode_utf8(&mut buf), style);
 }
 
 fn parse_inline_into(s: &str, style: InlineStyle, b: &mut InlineBuilder) {
@@ -102,7 +228,8 @@ fn parse_inline_into(s: &str, style: InlineStyle, b: &mut InlineBuilder) {
             && let Some(next) = rest[1..].chars().next()
             && is_ascii_punctuation(next)
         {
-            push_literal_char(b, next, style);
+            let mut buf = [0u8; 4];
+            b.push_raw(next.encode_utf8(&mut buf), style);
             i += 1 + next.len_utf8();
             continue;
         }
@@ -115,7 +242,7 @@ fn parse_inline_into(s: &str, style: InlineStyle, b: &mut InlineBuilder) {
                 code = &code[1..code.len() - 1];
             }
             let code_style = InlineStyle { code: true, ..style };
-            b.push_text(code, code_style);
+            b.push_raw(code, code_style);
             i += 1 + rel + 1;
             continue;
         }
@@ -160,10 +287,25 @@ fn parse_inline_into(s: &str, style: InlineStyle, b: &mut InlineBuilder) {
                 i += 1 + rel + 1;
                 continue;
             }
+            b.push_raw(&rest[..ch.len_utf8()], style);
+            i += ch.len_utf8();
+            continue;
         }
 
-        push_literal_char(b, ch, style);
-        i += ch.len_utf8();
+        let run_start = i;
+        while i < s.len() {
+            let c = s[i..].chars().next().unwrap_or('\0');
+            if matches!(c, '\\' | '`' | '*' | '_') {
+                break;
+            }
+            i += c.len_utf8();
+        }
+        if i > run_start {
+            b.push_prose(&s[run_start..i], style);
+        } else {
+            b.push_raw(&rest[..ch.len_utf8()], style);
+            i += ch.len_utf8();
+        }
     }
 }
 
@@ -388,24 +530,12 @@ pub fn parse_markdown(source: &str) -> Vec<Block> {
                     break;
                 }
             }
-            let inline = parse_inline(&content, 17.0);
-            let prefix = format!("{marker}  ");
-            let shift = prefix.len() as u32;
-            let spans = inline
-                .spans
-                .into_iter()
-                .map(|span| Span {
-                    start: span.start + shift,
-                    end: span.end + shift,
-                    ..span
-                })
-                .collect();
-            let text = format!("{prefix}{}", inline.plain);
+            let inline = parse_inline(&content, 18.0);
             blocks.push(Block {
-                kind: BlockKind::ListItem { ordered },
-                label: inline.plain,
-                text,
-                spans,
+                kind: BlockKind::ListItem { ordered, marker },
+                label: inline.plain.clone(),
+                text: inline.plain,
+                spans: inline.spans,
             });
             continue;
         }
@@ -458,13 +588,37 @@ mod tests {
         let blocks = parse_markdown(md);
         assert_eq!(blocks[0].kind, BlockKind::Quote);
         assert_eq!(blocks[0].label, "A quoted line. Second line.");
-        assert_eq!(blocks[1].kind, BlockKind::ListItem { ordered: false });
-        assert!(blocks[1].text.starts_with("•  one"));
-        assert_eq!(blocks[2].kind, BlockKind::ListItem { ordered: false });
-        assert_eq!(blocks[3].kind, BlockKind::ListItem { ordered: true });
-        assert!(blocks[3].text.starts_with("1.  first"));
-        assert_eq!(blocks[4].kind, BlockKind::ListItem { ordered: true });
-        assert!(blocks[4].text.starts_with("2.  second"));
+        assert_eq!(
+            blocks[1].kind,
+            BlockKind::ListItem {
+                ordered: false,
+                marker: "•".to_string()
+            }
+        );
+        assert_eq!(blocks[1].text, "one");
+        assert_eq!(
+            blocks[2].kind,
+            BlockKind::ListItem {
+                ordered: false,
+                marker: "•".to_string()
+            }
+        );
+        assert_eq!(
+            blocks[3].kind,
+            BlockKind::ListItem {
+                ordered: true,
+                marker: "1.".to_string()
+            }
+        );
+        assert_eq!(blocks[3].text, "first");
+        assert_eq!(
+            blocks[4].kind,
+            BlockKind::ListItem {
+                ordered: true,
+                marker: "2.".to_string()
+            }
+        );
+        assert_eq!(blocks[4].text, "second");
         assert_eq!(blocks[5].kind, BlockKind::Code);
         assert_eq!(blocks[5].text, "alpha = 1");
     }
@@ -512,4 +666,49 @@ mod tests {
         assert_eq!(inline.len(), 1);
         assert!(inline[0].label.contains("**"));
     }
+
+    #[test]
+    fn smart_punctuation_applies_to_prose_only() {
+        let md = "He said \"don't wait -- it's 'fine'...\" --- really.\n\nUse `\"raw\" -- 'code' ...` here.\n\n```text\n\"raw\" -- 'x' ... ---\n```\n";
+        let blocks = parse_markdown(md);
+        assert_eq!(
+            blocks[0].label,
+            "He said “don’t wait – it’s ‘fine’…” — really."
+        );
+        assert_eq!(
+            blocks[1].label,
+            "Use \"raw\" -- 'code' ... here."
+        );
+        assert_eq!(blocks[1].spans.len(), 1, "inline code span must survive");
+        assert_eq!(blocks[2].kind, BlockKind::Code);
+        assert_eq!(blocks[2].text, "\"raw\" -- 'x' ... ---");
+    }
+
+    #[test]
+    fn citations_are_glued_with_nbsp_in_prose_only() {
+        let md = "A claim [1] and another [12].\n\nSee `arr[1]` and `x [2]`.\n\n```text\nvalue [3]\n```\n";
+        let blocks = parse_markdown(md);
+        assert_eq!(
+            blocks[0].label,
+            "A claim\u{00A0}[1] and another\u{00A0}[12]."
+        );
+        assert!(!blocks[0].label.contains(" [1]"));
+        assert!(!blocks[0].label.contains(" [12]"));
+        assert_eq!(blocks[1].label, "See arr[1] and x [2].");
+        assert_eq!(blocks[2].text, "value [3]");
+    }
+
+    #[test]
+    fn smart_punctuation_preserves_span_byte_ranges() {
+        let blocks = parse_markdown("A **\"quoted\" -- bold** claim [1].");
+        let b = &blocks[0];
+        assert_eq!(b.label, "A “quoted” – bold claim\u{00A0}[1].");
+        assert!(b.spans.iter().any(|s| s.weight == Some(700.0)));
+        for span in &b.spans {
+            assert!(span.start < span.end);
+            assert!(b.text.is_char_boundary(span.start as usize));
+            assert!(b.text.is_char_boundary(span.end as usize));
+        }
+    }
+
 }

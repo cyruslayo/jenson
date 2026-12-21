@@ -8,6 +8,8 @@ use rune::AppSpec;
 fn main() {
     rune::run(AppSpec::<scenes::ReaderState> {
         scenes: scenes::SCENES,
+        fonts: reader::APP_FONTS,
+        families: (reader::DEFAULT_SANS_FAMILY, reader::DEFAULT_MONO_FAMILY),
         poll: Some(scenes::poll),
         on_key: Some(scenes::on_key),
         ..AppSpec::new(

@@ -183,9 +183,10 @@ jobs:
           cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --scene saliency --script verification/fixtures/saliency_04_focus_reveal.script.json --snap verification/out/sal_04_focus_reveal.png --tree verification/out/sal_04_focus_reveal.tree.json --at 0.6 --size 1280x800
           cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --scene saliency --script verification/fixtures/saliency_05_anim.script.json --strip verification/out/sal_05_anim.png --frames 6 --fps 30 --size 1280x800
           cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --snap verification/out/ui_m1_wide.png --tree verification/out/ui_m1_wide.tree.json --at 0.2 --size 1280x800
-          Set-Content -Path verification/out/ui_m1_scrolled.script.json -Encoding utf8 -Value '[{"t":0.05,"type":"wheel","x":640,"y":420,"dx":0,"dy":-150},{"t":0.10,"type":"wheel","x":640,"y":420,"dx":0,"dy":-150},{"t":0.15,"type":"wheel","x":640,"y":420,"dx":0,"dy":-150},{"t":0.20,"type":"wheel","x":640,"y":420,"dx":0,"dy":-150}]'
+          Set-Content -Path verification/out/ui_m1_scrolled.script.json -Encoding utf8 -Value '[{"t":0.05,"type":"wheel","x":640,"y":420,"dx":0,"dy":-685},{"t":0.10,"type":"wheel","x":640,"y":420,"dx":0,"dy":-685},{"t":0.15,"type":"wheel","x":640,"y":420,"dx":0,"dy":-685},{"t":0.20,"type":"wheel","x":640,"y":420,"dx":0,"dy":-685}]'
           cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --script verification/out/ui_m1_scrolled.script.json --snap verification/out/ui_m1_scrolled.png --tree verification/out/ui_m1_scrolled.tree.json --at 0.5 --size 1280x800
           cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --snap verification/out/ui_m1_narrow.png --tree verification/out/ui_m1_narrow.tree.json --at 0.2 --size 760x800
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --snap verification/out/ui_m1_narrow_520.png --tree verification/out/ui_m1_narrow_520.tree.json --at 0.2 --size 520x800
 
           $expected = @(
             "m0_smoke.png", "m0_smoke.json", "scene_fold.png", "scene_fold.json",
@@ -209,7 +210,8 @@ jobs:
             "sal_05_anim.png",
             "ui_m1_wide.png", "ui_m1_wide.tree.json",
             "ui_m1_scrolled.png", "ui_m1_scrolled.tree.json",
-            "ui_m1_narrow.png", "ui_m1_narrow.tree.json"
+            "ui_m1_narrow.png", "ui_m1_narrow.tree.json",
+            "ui_m1_narrow_520.png", "ui_m1_narrow_520.tree.json"
           )
           foreach ($f in $expected) {
             $p = "verification/out/$f"
@@ -504,7 +506,7 @@ jobs:
           $wb0 = Find-Rect $wide "reader:block:0"
           $sb0 = Find-Rect $scrolled "reader:block:0"
           $scrollDy = $wb0[1] - $sb0[1]
-          if ([Math]::Abs($scrollDy - 600.0) -gt 2.0) { throw "ui_m1_scrolled block 0 expected 600px upward delta, got $scrollDy" }
+          if ([Math]::Abs($scrollDy - 2740.0) -gt 2.0) { throw "ui_m1_scrolled block 0 expected 2740px upward delta, got $scrollDy" }
           $wthumb = Find-Rect $wide "reader:scroll-thumb"
           $sthum = Find-Rect $scrolled "reader:scroll-thumb"
           $sbar = Find-Rect $scrolled "reader:scrollbar"
@@ -524,6 +526,22 @@ jobs:
             if ($b.rect[0] -lt -0.05 -or ($b.rect[0] + $b.rect[2]) -gt 760.05) { throw "ui_m1_narrow block $($b.key) overflows 760px viewport: $($b.rect -join ',')" }
           }
           if (@($narrow.elements | Where-Object { $_.rect[0] -lt -0.05 -or ($_.rect[0] + $_.rect[2]) -gt 760.05 }).Count -gt 0) { throw "ui_m1_narrow has horizontal overflow" }
+
+          $narrow520 = Read-Tree "verification/out/ui_m1_narrow_520.tree.json"
+          if (@($narrow520.warnings).Count -gt 0) { throw "ui_m1_narrow_520 must have zero warnings" }
+          if (@($narrow520.elements | Where-Object { $_.textCut -eq $true -and $_.key -ne "reader:title" }).Count -gt 0) { throw "ui_m1_narrow_520 may only ellipsize the running header title" }
+          $n520col = Find-Rect $narrow520 "reader:column"
+          $n520rail = Find-Rect $narrow520 "reader:scrollbar"
+          if ($n520col[2] -gt 660.05) { throw "ui_m1_narrow_520 reading column exceeds 660px: $($n520col[2])" }
+          if (($n520col[0] + $n520col[2]) -gt ($n520rail[0] - 16.0 + 0.05)) { throw "ui_m1_narrow_520 column collides with scrollbar rail" }
+          if (($n520rail[0] + $n520rail[2]) -gt 520.05) { throw "ui_m1_narrow_520 scrollbar rail overflows viewport" }
+          $n520blocks = @($narrow520.elements | Where-Object { $_.key -match '^reader:block:\d+$' })
+          if ($n520blocks.Count -lt 20) { throw "ui_m1_narrow_520 expected full sample paper blocks, got $($n520blocks.Count)" }
+          foreach ($b in $n520blocks) {
+            if ($b.rect[0] -lt -0.05 -or ($b.rect[0] + $b.rect[2]) -gt ($n520rail[0] - 16.0 + 0.05)) { throw "ui_m1_narrow_520 block $($b.key) collides with scrollbar rail: $($b.rect -join ',')" }
+            if ($b.textCut -eq $true) { throw "ui_m1_narrow_520 block $($b.key) text was cut" }
+          }
+          if (@($narrow520.elements | Where-Object { $_.rect[0] -lt -0.05 -or ($_.rect[0] + $_.rect[2]) -gt 520.05 }).Count -gt 0) { throw "ui_m1_narrow_520 has horizontal overflow" }
 
       - name: Upload headless artifacts
         if: always()

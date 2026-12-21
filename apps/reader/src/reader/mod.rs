@@ -12,8 +12,8 @@ use std::path::Path;
 use std::rc::Rc;
 
 use rune::{
-    Color, Cx, El, Key, KeyEvent, ScrollPos, ScrollSpec, Spring, TextStyle, Tx, WheelEvent,
-    col, el, rich, row, text,
+    Color, Cx, El, Family, Key, KeyEvent, ScrollPos, ScrollSpec, Span, SpanBox, Spring, TextCase,
+    TextStyle, Tx, WheelEvent, col, el, rich, row, text,
 };
 
 use crate::scenes::{ReaderState, SceneId};
@@ -22,42 +22,81 @@ use markdown::{Block, BlockKind, parse_markdown};
 /// Bundled default document. Kept at the repository root so it is shared with tooling and docs.
 pub const SAMPLE_PAPER: &str = include_str!("../../../../assets/sample_paper.md");
 
+/// Default sans slot for the existing scene labs (kept in the bundled font set).
+pub const DEFAULT_SANS_FAMILY: &str = "Inter";
+/// Default mono slot, resolving `.mono()` to Source Code Pro.
+pub const DEFAULT_MONO_FAMILY: &str = "Source Code Pro";
+/// Serif reading face used by the default reader shell.
+pub const SERIF_FAMILY: &str = "Source Serif 4";
+/// Sans face used by the quiet running header and folio.
+pub const HEADER_SANS_FAMILY: &str = "IBM Plex Sans";
+
+/// Font bytes registered through `AppSpec::fonts`. Inter is included so the existing
+/// `--scene` labs keep their exact default sans metrics; the reader shell uses Source Serif 4,
+/// IBM Plex Sans, and Source Code Pro.
+pub const READER_FONTS: &[&[u8]] = &[
+    include_bytes!("../../assets/fonts/SourceSerif4-Regular.ttf"),
+    include_bytes!("../../assets/fonts/SourceSerif4-Medium.ttf"),
+    include_bytes!("../../assets/fonts/SourceSerif4-SemiBold.ttf"),
+    include_bytes!("../../assets/fonts/SourceSerif4-Italic.ttf"),
+    include_bytes!("../../assets/fonts/IBMPlexSans-Medium.ttf"),
+    include_bytes!("../../assets/fonts/SourceCodePro-Regular.ttf"),
+];
+
+pub const APP_FONTS: &[&[u8]] = &[
+    include_bytes!("../../assets/fonts/Inter-Regular.ttf"),
+    include_bytes!("../../assets/fonts/Inter-Medium.ttf"),
+    include_bytes!("../../assets/fonts/Inter-SemiBold.ttf"),
+    READER_FONTS[0],
+    READER_FONTS[1],
+    READER_FONTS[2],
+    READER_FONTS[3],
+    READER_FONTS[4],
+    READER_FONTS[5],
+];
+
 pub const TOPBAR_H: f32 = 40.0;
-pub const TOPBAR_PAD_X: f32 = 20.0;
 pub const COLUMN_W: f32 = 660.0;
-pub const RIGHT_LANE_W: f32 = 300.0;
-pub const GUTTER_W: f32 = 32.0;
 pub const WIDE_MIN_WIDTH: f32 = 1060.0;
-pub const WIDE_LEFT_MIN: f32 = 48.0;
+pub const WIDE_LEFT_FRACTION: f32 = 0.15;
+pub const WIDE_LEFT_MIN: f32 = 96.0;
 pub const NARROW_PAD_X: f32 = 32.0;
 pub const SCROLLBAR_W: f32 = 12.0;
 pub const SCROLL_THUMB_W: f32 = 8.0;
+pub const RAIL_CLEARANCE: f32 = 16.0;
 pub const SCROLL_STEP_PX: f32 = 48.0;
 pub const PAGE_FRACTION: f32 = 0.85;
 pub const MIN_THUMB_H: f32 = 28.0;
-pub const TOP_PADDING: f32 = 48.0;
-pub const BOTTOM_PADDING: f32 = 96.0;
+/// Baseline unit of the Bringhurst vertical rhythm.
+pub const BASELINE: f32 = 28.0;
+/// First block top breathing room when it has no larger top margin of its own.
+pub const TOP_BREATHING: f32 = BASELINE;
+pub const BOTTOM_PADDING: f32 = 4.0 * BASELINE;
+pub const HEADER_TRACKING_EM: f32 = 0.08;
+pub const HEADER_FONT_SIZE: f32 = 12.0;
+pub const LIST_MARKER_INDENT: f32 = 30.0;
+pub const LIST_MARKER_GAP: f32 = 6.0;
 
 pub fn paper() -> Color {
-    Color::srgb(0xFAF9F6)
+    Color::srgb(0xF9F7F2)
 }
 pub fn ink() -> Color {
-    Color::srgb(0x1C1B18)
+    Color::srgb(0x1F1D1A)
 }
 pub fn secondary_ink() -> Color {
-    Color::srgb(0x6B675E)
+    Color::srgb(0x666057)
 }
 pub fn hairline() -> Color {
-    Color::srgb(0xE6E2D8)
+    Color::srgb(0xE6E1D6)
 }
 pub fn code_bg() -> Color {
-    Color::srgb(0xF2F0EA)
+    Color::srgb(0xF2EFE9)
 }
 pub fn quote_ink() -> Color {
-    Color::srgb(0x4A4740)
+    Color::srgb(0x3D3933)
 }
 pub fn quote_accent() -> Color {
-    Color::srgb(0xD5CFC2)
+    Color::srgb(0xD6CFC2)
 }
 pub fn thumb_color() -> Color {
     Color::srgb(0xC8C3B8)
@@ -141,14 +180,15 @@ pub fn is_wide_width(win_w: f32) -> bool {
 
 /// Column geometry for a viewport width.
 ///
-/// Wide (`>= 1060 px`): a fixed 660 px column, left-of-center with at least 48 px left padding and
-/// a reserved 32 px gutter + 300 px right lane (plus the 12 px scrollbar rail). Narrow: the
-/// available width minus 32 px on each side, capped at 660 px and centered.
+/// Wide (`>= 1060 px`): the asymmetric book-page canon — a 660 px measure set at a comfortable
+/// left breathing margin (15% of the page, at least 96 px) with the generous remainder held on
+/// the right for future marginalia and the scrollbar rail. Narrow: the available width minus
+/// 32 px on each side, capped at 660 px and centered, staying clear of the 12 px rail down to
+/// 520 px.
 pub fn column_geometry(win_w: f32) -> ColumnGeometry {
     let w = if win_w.is_finite() { win_w.max(0.0) } else { 0.0 };
     if is_wide_width(w) {
-        let leftover = w - COLUMN_W - GUTTER_W - RIGHT_LANE_W - SCROLLBAR_W;
-        let page_pad = (leftover * 0.5).max(WIDE_LEFT_MIN);
+        let page_pad = (w * WIDE_LEFT_FRACTION).max(WIDE_LEFT_MIN);
         ColumnGeometry {
             wide: true,
             page_pad,
@@ -156,7 +196,9 @@ pub fn column_geometry(win_w: f32) -> ColumnGeometry {
         }
     } else {
         let available = (w - 2.0 * NARROW_PAD_X).max(0.0);
-        let column_w = available.min(COLUMN_W);
+        let rail_x = (w - SCROLLBAR_W).max(0.0);
+        let rail_bounded = (rail_x - RAIL_CLEARANCE - NARROW_PAD_X).max(0.0);
+        let column_w = available.min(rail_bounded).min(COLUMN_W);
         let page_pad = ((w - column_w) * 0.5).max(0.0);
         ColumnGeometry {
             wide: false,
@@ -164,6 +206,46 @@ pub fn column_geometry(win_w: f32) -> ColumnGeometry {
             column_w,
         }
     }
+}
+
+/// Vertical margins `(top, bottom)` in points for a block, before adjacent-margin collapsing.
+pub fn block_margins(kind: &BlockKind) -> (f32, f32) {
+    match kind {
+        BlockKind::Heading(1) => (42.0, 28.0),
+        BlockKind::Heading(2) => (49.0, 14.0),
+        BlockKind::Heading(_) => (35.0, 10.0),
+        BlockKind::Paragraph => (0.0, 14.0),
+        BlockKind::Quote => (28.0, 28.0),
+        BlockKind::ListItem { .. } => (0.0, 6.0),
+        BlockKind::Code => (0.0, 14.0),
+    }
+}
+
+/// Advance width of a list marker in the bundled Source Serif 4 Regular face at 18 px.
+/// The metrics come from the font's hmtx table: bullet 305, period 301, digits 510 units/1000.
+fn marker_advance_px(marker: &str) -> f32 {
+    let units: f32 = marker
+        .chars()
+        .map(|c| match c {
+            '•' => 305.0,
+            '.' => 301.0,
+            '0'..='9' => 510.0,
+            _ => 510.0,
+        })
+        .sum();
+    units * 18.0 / 1000.0
+}
+
+fn serif_font(size: f32, weight: f32, line_height: f32) -> TextStyle {
+    TextStyle::new(size, weight)
+        .family(Family::Named(SERIF_FAMILY))
+        .lh(line_height)
+}
+
+fn header_sans_font(weight: f32, line_height: f32) -> TextStyle {
+    TextStyle::new(HEADER_FONT_SIZE, weight)
+        .family(Family::Named(HEADER_SANS_FAMILY))
+        .lh(line_height)
 }
 
 pub fn clamp_scroll(offset: f32, max_scroll: f32) -> f32 {
@@ -454,84 +536,89 @@ fn inline_element(block: &Block, font: TextStyle, color: Color) -> El {
         .w_full()
 }
 
-fn render_block(idx: usize, block: &Block) -> El {
+fn render_block(idx: usize, block: &Block, margin_top: f32, margin_bottom: f32) -> El {
     let key = format!("reader:block:{idx}");
-    match block.kind {
-        BlockKind::Heading(1) => col()
-            .key(key)
-            .w_full()
-            .mb(24.0)
+    let base = col()
+        .key(key)
+        .w_full()
+        .mt(margin_top)
+        .mb(margin_bottom);
+    match &block.kind {
+        BlockKind::Heading(1) => base
             .role("heading")
             .label(block.label.clone())
             .child(inline_element(
                 block,
-                TextStyle::new(28.0, 700.0).lh(35.0),
+                serif_font(30.0, 600.0, 38.0),
                 ink(),
             )),
-        BlockKind::Heading(2) => col()
-            .key(key)
-            .w_full()
-            .mt(32.0)
-            .mb(12.0)
+        BlockKind::Heading(2) => base
             .role("heading")
             .label(block.label.clone())
             .child(inline_element(
                 block,
-                TextStyle::new(21.0, 600.0).lh(28.35),
+                serif_font(22.0, 500.0, 28.0),
                 ink(),
             )),
-        BlockKind::Heading(_) => col()
-            .key(key)
-            .w_full()
-            .mt(24.0)
-            .mb(8.0)
+        BlockKind::Heading(_) => base
             .role("heading")
             .label(block.label.clone())
             .child(inline_element(
                 block,
-                TextStyle::new(17.5, 600.0).lh(24.5),
+                serif_font(18.0, 400.0, 28.0).italic(),
                 ink(),
             )),
-        BlockKind::Paragraph => col()
-            .key(key)
-            .w_full()
-            .mb(16.0)
+        BlockKind::Paragraph => base
             .role("paragraph")
             .label(block.label.clone())
             .child(inline_element(
                 block,
-                TextStyle::new(17.0, 400.0).lh(28.05),
+                serif_font(18.0, 400.0, 28.0),
                 ink(),
             )),
-        BlockKind::Quote => col()
-            .key(key)
-            .w_full()
-            .mb(16.0)
-            .pl(16.0)
-            .border_sides([0.0, 0.0, 0.0, 3.0], quote_accent())
+        BlockKind::Quote => base
+            .pl(26.5)
+            .border_sides([0.0, 0.0, 0.0, 1.5], quote_accent())
             .border_layout()
             .role("blockquote")
             .label(block.label.clone())
             .child(inline_element(
                 block,
-                TextStyle::new(16.5, 400.0).lh(26.4),
+                serif_font(17.0, 400.0, 28.0).italic(),
                 quote_ink(),
             )),
-        BlockKind::ListItem { .. } => col()
-            .key(key)
-            .w_full()
-            .mb(6.0)
-            .pl(20.0)
-            .role("listitem")
-            .label(block.label.clone())
-            .child(
-                inline_element(block, TextStyle::new(17.0, 400.0).lh(27.2), ink())
-                    .hanging_indent(20.0),
-            ),
-        BlockKind::Code => col()
-            .key(key)
-            .w_full()
-            .mb(16.0)
+        BlockKind::ListItem { marker, .. } => {
+            let marker_len = marker.len();
+            let marker_w = marker_advance_px(marker);
+            let lead = (LIST_MARKER_INDENT - LIST_MARKER_GAP - marker_w).max(0.0);
+            let mut spans = Vec::with_capacity(block.spans.len() + 1);
+            spans.push(Span::new(0, marker_len).color(secondary_ink()));
+            for span in &block.spans {
+                spans.push(Span {
+                    start: span.start + marker_len as u32,
+                    end: span.end + marker_len as u32,
+                    ..span.clone()
+                });
+            }
+            let mut content = String::with_capacity(marker_len + block.text.len());
+            content.push_str(marker);
+            content.push_str(&block.text);
+            let marker_box = SpanBox::new()
+                .pad_x(lead, LIST_MARKER_GAP)
+                .pad_y(0.0, 0.0);
+            let text_el = rich(content.as_str(), spans)
+                .font(serif_font(18.0, 400.0, 28.0))
+                .color(ink())
+                .wrap()
+                .wrap_anywhere()
+                .w_full()
+                .text_indent(-LIST_MARKER_INDENT)
+                .span_box(0..marker_len, marker_box);
+            base.role("listitem")
+                .label(block.label.clone())
+                .child(text_el)
+        }
+        BlockKind::Code => base
             .padding(14.0)
             .radius(6.0)
             .fill(code_bg())
@@ -539,7 +626,7 @@ fn render_block(idx: usize, block: &Block) -> El {
             .label(block.label.clone())
             .child(
                 text(block.text.as_str())
-                    .font(TextStyle::new(14.5, 400.0).mono().lh(21.75))
+                    .font(TextStyle::new(15.5, 400.0).mono().lh(24.0))
                     .color(ink())
                     .wrap()
                     .wrap_anywhere()
@@ -567,12 +654,12 @@ fn error_view(error: &LoadError) -> El {
                         .key("reader:error")
                         .w_full()
                         .max_w(520.0)
-                        .gap(10.0)
+                        .gap(12.0)
                         .role("alert")
                         .label(message.clone())
                         .child(
                             text(heading)
-                                .font(TextStyle::new(20.0, 600.0).lh(28.0))
+                                .font(serif_font(24.0, 500.0, 32.0))
                                 .color(ink())
                                 .wrap()
                                 .wrap_anywhere()
@@ -580,7 +667,7 @@ fn error_view(error: &LoadError) -> El {
                         )
                         .child(
                             text(message.as_str())
-                                .font(TextStyle::new(15.0, 400.0).lh(24.0))
+                                .font(serif_font(16.5, 400.0, 26.0))
                                 .color(secondary_ink())
                                 .wrap()
                                 .wrap_anywhere()
@@ -607,14 +694,20 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
         scroll_h
     };
     let progress_text = format!("{}%", progress_percent(shell.scroll_y, max_scroll));
-    let title_w = (win_w - 2.0 * TOPBAR_PAD_X - 44.0 - 16.0).max(80.0);
+    let progress_w = 44.0;
+    let header_gap = 12.0;
+    let title_w = (geom.column_w - header_gap - progress_w).max(80.0);
+    let topbar_left = geom.page_pad;
+    let topbar_right = (win_w - (geom.page_pad + geom.column_w)).max(0.0);
+    let title_tracking = HEADER_FONT_SIZE * HEADER_TRACKING_EM;
 
     let topbar = row()
         .key("reader:topbar")
         .w_full()
         .h(TOPBAR_H)
-        .px(TOPBAR_PAD_X)
-        .gap(16.0)
+        .pl(topbar_left)
+        .pr(topbar_right)
+        .gap(header_gap)
         .center_y()
         .justify_between()
         .fill(paper())
@@ -622,8 +715,9 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
         .child(
             text(shell.title.as_str())
                 .key("reader:title")
-                .font(TextStyle::new(13.0, 600.0).lh(18.0))
-                .color(ink())
+                .font(header_sans_font(500.0, 16.0).tracking(title_tracking))
+                .text_case(TextCase::Uppercase)
+                .color(secondary_ink())
                 .w(title_w)
                 .truncate()
                 .label(shell.title.clone()),
@@ -631,13 +725,14 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
         .child(
             row()
                 .key("reader:progress")
-                .w(44.0)
+                .w(progress_w)
                 .justify_end()
                 .role("status")
                 .label(progress_text.clone())
                 .child(
                     text(progress_text.as_str())
-                        .font(TextStyle::new(12.0, 500.0).lh(16.0))
+                        .font(header_sans_font(500.0, 16.0))
+                        .font_features([(*b"tnum", 1)])
                         .color(secondary_ink()),
                 ),
         );
@@ -645,11 +740,27 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
     let mut column = col()
         .key("reader:column")
         .w(geom.column_w)
-        .pt(TOP_PADDING)
+        .pt(0.0)
         .pb(BOTTOM_PADDING)
         .gap(0.0);
+    let mut prev_bottom = 0.0_f32;
     for (idx, block) in shell.blocks.iter().enumerate() {
-        column = column.child(render_block(idx, block));
+        let (top, mut bottom) = block_margins(&block.kind);
+        if matches!(&block.kind, BlockKind::ListItem { .. })
+            && !matches!(
+                shell.blocks.get(idx + 1).map(|next| &next.kind),
+                Some(BlockKind::ListItem { .. })
+            )
+        {
+            bottom = 14.0;
+        }
+        let effective_top = if idx == 0 {
+            top.max(TOP_BREATHING)
+        } else {
+            (top - prev_bottom).max(0.0)
+        };
+        column = column.child(render_block(idx, block, effective_top, bottom));
+        prev_bottom = bottom;
     }
     let content_row = row().w_full().pl(geom.page_pad).child(column);
 
@@ -728,12 +839,20 @@ mod tests {
         }
     }
 
+    fn install_reader_fonts(rt: &mut Runtime<ReaderState>) {
+        for &font in READER_FONTS {
+            let _ = rt.add_static_font(font);
+        }
+        rt.set_font_families(DEFAULT_SANS_FAMILY, DEFAULT_MONO_FAMILY);
+    }
+
     fn render_reader(shell: ReaderShell, size: (f32, f32)) -> Runtime<ReaderState> {
         let env = Env {
             system_dark: false,
             scale: 1.0,
         };
         let mut rt = Runtime::new(reader_state(shell), scenes::view, size, env);
+        install_reader_fonts(&mut rt);
         rt.frame(0.0);
         rt
     }
@@ -781,10 +900,15 @@ mod tests {
         let wide = column_geometry(1280.0);
         assert!(wide.wide);
         assert_eq!(wide.column_w, 660.0);
-        assert!(wide.page_pad >= 48.0);
+        assert!(wide.page_pad >= WIDE_LEFT_MIN);
+        assert!(wide.page_pad >= 1280.0 * 0.14 && wide.page_pad <= 1280.0 * 0.16);
+        assert!((wide.page_pad - 192.0).abs() < 0.01);
         let wide_min = column_geometry(1060.0);
         assert!(wide_min.wide);
-        assert!(wide_min.page_pad >= 48.0);
+        assert!(wide_min.page_pad >= WIDE_LEFT_MIN);
+        assert!(wide_min.page_pad >= 1060.0 * 0.14 && wide_min.page_pad <= 1060.0 * 0.16);
+        // Generous right outer margin (future marginalia lane) is the remainder.
+        assert!(1280.0 - wide.page_pad - wide.column_w > 400.0);
 
         let narrow = column_geometry(760.0);
         assert!(!narrow.wide);
@@ -794,6 +918,13 @@ mod tests {
         let narrower = column_geometry(700.0);
         assert_eq!(narrower.column_w, 636.0);
         assert_eq!(narrower.page_pad, 32.0);
+
+        let stress = column_geometry(520.0);
+        assert!(!stress.wide);
+        assert_eq!(stress.column_w, 456.0);
+        assert_eq!(stress.page_pad, 32.0);
+        let rail_x = 520.0 - SCROLLBAR_W;
+        assert!(stress.page_pad + stress.column_w <= rail_x - RAIL_CLEARANCE);
     }
 
     #[test]
@@ -836,7 +967,14 @@ mod tests {
     #[test]
     fn missing_empty_and_unreadable_files_produce_structured_errors() {
         let dir = std::env::temp_dir();
-        let tag = format!("jenson-ui-m1-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+        let tag = format!(
+            "jenson-ui-m1-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
         let missing = dir.join(format!("{tag}-missing.md"));
         let shell = ReaderShell::from_path(&missing);
         let err = shell.error.clone().expect("missing file must produce error");
@@ -873,6 +1011,7 @@ mod tests {
             scale: 1.0,
         };
         let mut rt = Runtime::new(state, scenes::view, (1280.0, 800.0), env);
+        install_reader_fonts(&mut rt);
         rt.frame(0.0);
         assert!(rt.find("reader:error").is_some(), "error state must mount reader:error");
         assert!(rt.find("reader:column").is_none(), "error state must not mount the document column");
@@ -897,6 +1036,7 @@ mod tests {
         let els = rt.elements();
         let column = els.iter().find(|e| e.key.as_deref() == Some("reader:column")).expect("column");
         assert!(column.rect[2] <= 660.05, "wide column must be <= 660 px, got {}", column.rect[2]);
+        assert!(column.rect[0] >= 96.0, "wide page left breathing margin must be >= 96 px");
         let progress = els.iter().find(|e| e.key.as_deref() == Some("reader:progress")).expect("progress");
         assert_eq!(progress.label.as_deref(), Some("0%"));
         let title = els.iter().find(|e| e.key.as_deref() == Some("reader:title")).expect("title");
@@ -907,6 +1047,125 @@ mod tests {
             .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("reader:block:")))
             .count();
         assert!(block_count >= 20, "expected the full sample essay, got {block_count} blocks");
+    }
+
+    #[test]
+    fn resolved_fonts_and_scale_match_bringhurst_roles() {
+        let rt = render_reader(ReaderShell::bundled(), (1280.0, 800.0));
+        let els = rt.elements();
+        let style_for = |prefix: &str| -> rune::ResolvedTextStyle {
+            els.iter()
+                .find(|e| {
+                    e.key.is_none()
+                        && e.text_style.is_some()
+                        && e.text
+                            .as_deref()
+                            .is_some_and(|t| t.starts_with(prefix))
+                })
+                .and_then(|e| e.text_style.clone())
+                .unwrap_or_else(|| panic!("missing text starting with {prefix:?}"))
+        };
+
+        let h1 = style_for("The Margin as a Medium");
+        assert_eq!(h1.family.as_deref(), Some(SERIF_FAMILY));
+        assert_eq!(h1.size, 30.0);
+        assert_eq!(h1.weight, 600.0);
+        assert_eq!(h1.line_height, 38.0);
+        assert!(!h1.italic);
+
+        let body = style_for("A scientific paper");
+        assert_eq!(body.family.as_deref(), Some(SERIF_FAMILY));
+        assert_eq!(body.size, 18.0);
+        assert_eq!(body.weight, 400.0);
+        assert_eq!(body.line_height, 28.0);
+        assert!(!body.italic);
+
+        let h2 = style_for("1. Reading Is Not Passive Reception");
+        assert_eq!(h2.family.as_deref(), Some(SERIF_FAMILY));
+        assert_eq!(h2.size, 22.0);
+        assert_eq!(h2.weight, 500.0);
+        assert_eq!(h2.line_height, 28.0);
+
+        let h3 = style_for("1.1 The Cost of Friction");
+        assert_eq!(h3.family.as_deref(), Some(SERIF_FAMILY));
+        assert_eq!(h3.size, 18.0);
+        assert_eq!(h3.weight, 400.0);
+        assert_eq!(h3.line_height, 28.0);
+        assert!(h3.italic);
+
+        let quote = style_for("The page is not a mirror");
+        assert_eq!(quote.family.as_deref(), Some(SERIF_FAMILY));
+        assert_eq!(quote.size, 17.0);
+        assert_eq!(quote.line_height, 28.0);
+        assert!(quote.italic);
+
+        let code = style_for("∑_{i=1}");
+        assert_eq!(code.family.as_deref(), Some(DEFAULT_MONO_FAMILY));
+        assert_eq!(code.size, 15.5);
+        assert_eq!(code.line_height, 24.0);
+
+        let title = els.iter().find(|e| e.key.as_deref() == Some("reader:title")).expect("title");
+        let title_style = title.text_style.clone().expect("title style");
+        assert_eq!(title_style.family.as_deref(), Some(HEADER_SANS_FAMILY));
+        assert_eq!(title_style.size, 12.0);
+        assert_eq!(title_style.weight, 500.0);
+        assert!((title_style.tracking - 0.96).abs() < 0.01, "tracking = +0.08em at 12px");
+        assert!(
+            title
+                .text
+                .as_deref()
+                .is_some_and(|t| t.contains("Margin as a Medium"))
+        );
+
+        let progress_text = els
+            .iter()
+            .find(|e| e.text.as_deref() == Some("0%") && e.text_style.is_some())
+            .expect("progress folio text");
+        let progress_style = progress_text.text_style.clone().unwrap();
+        assert_eq!(progress_style.family.as_deref(), Some(HEADER_SANS_FAMILY));
+        assert_eq!(progress_style.size, 12.0);
+
+        assert!(els.iter().any(|e| e.text.as_deref().is_some_and(|t| t.contains('α') && t.contains('θ'))));
+        assert!(els.iter().any(|e| e.text.as_deref().is_some_and(|t| t.contains('∑'))));
+    }
+
+    #[test]
+    fn bundled_paper_applies_smart_punctuation_and_citation_glue() {
+        let shell = ReaderShell::bundled();
+        let quote = shell
+            .blocks
+            .iter()
+            .find(|b| matches!(b.kind, BlockKind::Quote))
+            .expect("sample quote");
+        assert!(quote.label.starts_with("The page is not a mirror"));
+        assert!(quote.label.contains("author’s"));
+        assert!(quote.label.ends_with("together."));
+
+        let reference = shell
+            .blocks
+            .iter()
+            .find(|b| b.label.contains("Journal of Reading Interfaces"))
+            .expect("reference paragraph");
+        assert!(reference.label.contains("“The Margin as a Medium,”"));
+        assert!(reference.label.contains("41–58") || reference.label.contains("41-58"));
+
+        let first_para = shell
+            .blocks
+            .iter()
+            .find(|b| matches!(b.kind, BlockKind::Paragraph))
+            .expect("first paragraph");
+        assert!(first_para.label.contains("thinking\u{00A0}[1]."));
+        assert!(!first_para.label.contains("thinking [1]"));
+
+        for block in shell.blocks.iter().filter(|b| matches!(b.kind, BlockKind::Code)) {
+            assert!(!block.text.contains('\u{00A0}'));
+            assert!(!block.text.contains('“'));
+            assert!(!block.text.contains('”'));
+            assert!(!block.text.contains('’'));
+            assert!(!block.text.contains('–'));
+            assert!(!block.text.contains('—'));
+            assert!(!block.text.contains('…'));
+        }
     }
 
     #[test]
@@ -959,5 +1218,49 @@ mod tests {
             assert!(e.rect[0] >= -0.01, "block starts left of viewport: {:?}", e.rect);
             assert!(e.rect[0] + e.rect[2] <= 760.05, "block overflows narrow viewport: {:?}", e.rect);
         }
+    }
+
+    #[test]
+    fn narrow_520_reflows_without_scrollbar_collision() {
+        let rt = render_reader(ReaderShell::bundled(), (520.0, 800.0));
+        let els = rt.elements();
+        let column = els.iter().find(|e| e.key.as_deref() == Some("reader:column")).expect("column");
+        let rail = els.iter().find(|e| e.key.as_deref() == Some("reader:scrollbar")).expect("scrollbar");
+        assert!(column.rect[2] <= 660.05);
+        assert!(column.rect[0] >= 0.0);
+        let col_right = column.rect[0] + column.rect[2];
+        assert!(
+            col_right <= rail.rect[0] - RAIL_CLEARANCE + 0.05,
+            "column right {col_right} must stay clear of scrollbar rail at {}",
+            rail.rect[0]
+        );
+        assert!(rail.rect[0] + rail.rect[2] <= 520.05, "scrollbar rail must remain inside viewport");
+        let thumb = els.iter().find(|e| e.key.as_deref() == Some("reader:scroll-thumb")).expect("thumb");
+        assert!(thumb.rect[0] >= rail.rect[0] - 0.01);
+        assert!(thumb.rect[0] + thumb.rect[2] <= rail.rect[0] + rail.rect[2] + 0.01);
+        assert!(thumb.rect[1] >= rail.rect[1] - 0.01);
+        assert!(thumb.rect[1] + thumb.rect[3] <= rail.rect[1] + rail.rect[3] + 0.01);
+
+        let blocks: Vec<_> = els
+            .iter()
+            .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("reader:block:")))
+            .collect();
+        assert!(blocks.len() >= 20);
+        for block in &blocks {
+            assert!(block.rect[0] >= -0.01, "block starts left of 520px viewport: {:?}", block.rect);
+            assert!(
+                block.rect[0] + block.rect[2] <= rail.rect[0] - RAIL_CLEARANCE + 0.05,
+                "block {} collides with scrollbar rail: {:?}",
+                block.key.as_deref().unwrap_or(""),
+                block.rect
+            );
+            assert!(!block.text_cut, "block text must not be cut at 520px");
+        }
+        assert!(!els.iter().any(|e| e.text_cut && e.key.as_deref() != Some("reader:title")),
+            "only the running header title may ellipsize at 520px");
+        assert!(
+            !els.iter().any(|e| e.rect[0] < -0.01 || e.rect[0] + e.rect[2] > 520.05),
+            "520px layout must have zero horizontal overflow"
+        );
     }
 }
