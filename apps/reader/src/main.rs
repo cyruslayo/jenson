@@ -81,6 +81,22 @@ mod tests {
     }
 
     #[test]
+    fn saliency_scene_mounts_blocks_without_wear_marks() {
+        let env = Env {
+            system_dark: false,
+            scale: 1.0,
+        };
+        let mut state = scenes::ReaderState::default();
+        scenes::saliency::enter(&mut state);
+        let mut rt = Runtime::new(state, scenes::view, (1280.0, 800.0), env);
+        rt.frame(0.0);
+        assert!(rt.find("sal:block:0").is_some(), "sal:block:0 must mount");
+        assert!(rt.find("sal:block:17").is_some(), "sal:block:17 must mount");
+        assert!(rt.find("sal:track").is_some(), "saliency scrollbar track must mount");
+        assert!(rt.find("sal:mark:2").is_none(), "quiet baseline has zero wear marks");
+    }
+
+    #[test]
     fn registered_scenes_match_expected_labs() {
         let names: Vec<&str> = scenes::SCENES.iter().map(|(n, _)| *n).collect();
         assert_eq!(names, ["smoke", "fold", "gloss", "pipeline", "saliency"]);

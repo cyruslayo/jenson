@@ -372,6 +372,7 @@ checksum = "20675572f6f24e9e76ef639bc5552774ed45f1c30e2951e1e99c59888861c539"
 name = "read-wear"
 version = "0.1.0"
 dependencies = [
+ "bolero",
  "core-units",
 ]
 
@@ -383,6 +384,7 @@ dependencies = [
  "doc-fold",
  "doc-ingest",
  "fluid-gloss",
+ "read-wear",
  "reader-pipeline",
  "rune",
  "vault-store",

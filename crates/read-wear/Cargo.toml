@@ -8,5 +8,8 @@ license.workspace = true
 [dependencies]
 core-units.workspace = true
 
+[dev-dependencies]
+bolero.workspace = true
+
 [lints]
 workspace = true

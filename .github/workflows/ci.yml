@@ -117,6 +117,9 @@ jobs:
           run_one reader-pipeline kani_absorbed_spans_contiguous 60
           run_one reader-pipeline kani_composed_focus_body_roundtrip_exact 60
           run_one reader-pipeline kani_screen_margin_cards_non_overlapping 60
+          run_one read-wear kani_opacity_legible_floor_always_holds 60
+          run_one read-wear kani_wear_saturation_no_overflow 60
+          run_one read-wear kani_scrollbar_marks_in_bounds 60
           echo "=== KANI HARNESS SUMMARY ==="
           for line in "${summary[@]}"; do
             echo "$line"
@@ -150,7 +153,7 @@ jobs:
         with:
           shared-key: rune-headless-windows
           cache-on-failure: true
-      - name: Run Rune headless smoke, fold, gloss, and pipeline scenes
+      - name: Run Rune headless smoke, fold, gloss, pipeline, and saliency scenes
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path verification/out | Out-Null
@@ -166,6 +169,11 @@ jobs:
           cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --scene pipeline --script verification/fixtures/pipeline_03_margin_fold.script.json --snap verification/out/pipe_03_margin_fold.png --tree verification/out/pipe_03_margin_fold.tree.json --at 0.6 --size 1280x800
           cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --scene pipeline --script verification/fixtures/pipeline_04_suppressed.script.json --snap verification/out/pipe_04_suppressed.png --tree verification/out/pipe_04_suppressed.tree.json --at 0.6 --size 1280x800
           cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --scene pipeline --script verification/fixtures/pipeline_05_anim.script.json --strip verification/out/pipe_05_anim.png --frames 6 --fps 30 --size 1280x800
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --scene saliency --snap verification/out/sal_01_quiet.png --tree verification/out/sal_01_quiet.tree.json --at 0.0 --size 1280x800
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --scene saliency --script verification/fixtures/saliency_02_gptsm.script.json --snap verification/out/sal_02_gptsm.png --tree verification/out/sal_02_gptsm.tree.json --at 0.6 --size 1280x800
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --scene saliency --script verification/fixtures/saliency_03_wear_track.script.json --snap verification/out/sal_03_wear_track.png --tree verification/out/sal_03_wear_track.tree.json --at 0.6 --size 1280x800
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --scene saliency --script verification/fixtures/saliency_04_focus_reveal.script.json --snap verification/out/sal_04_focus_reveal.png --tree verification/out/sal_04_focus_reveal.tree.json --at 0.6 --size 1280x800
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --scene saliency --script verification/fixtures/saliency_05_anim.script.json --strip verification/out/sal_05_anim.png --frames 6 --fps 30 --size 1280x800
 
           $expected = @(
             "m0_smoke.png", "m0_smoke.json", "scene_fold.png", "scene_fold.json",
@@ -178,7 +186,12 @@ jobs:
             "pipe_02_interline_fold.png", "pipe_02_interline_fold.tree.json",
             "pipe_03_margin_fold.png", "pipe_03_margin_fold.tree.json",
             "pipe_04_suppressed.png", "pipe_04_suppressed.tree.json",
-            "pipe_05_anim.png"
+            "pipe_05_anim.png",
+            "sal_01_quiet.png", "sal_01_quiet.tree.json",
+            "sal_02_gptsm.png", "sal_02_gptsm.tree.json",
+            "sal_03_wear_track.png", "sal_03_wear_track.tree.json",
+            "sal_04_focus_reveal.png", "sal_04_focus_reveal.tree.json",
+            "sal_05_anim.png"
           )
           foreach ($f in $expected) {
             $p = "verification/out/$f"
@@ -290,6 +303,79 @@ jobs:
           if ($p4hidden.label -notmatch "1 gloss hidden") { throw "pipe fold spine badge must report 1 gloss hidden" }
           $p4spine = $p4.elements | Where-Object { $_.key -eq "pipe:spine:0" } | Select-Object -First 1
           if ($null -eq $p4spine -or $p4spine.label -notmatch "1 gloss hidden") { throw "pipe fold spine label must include folded_gloss_count" }
+
+          $sal1 = Read-Tree "verification/out/sal_01_quiet.tree.json"
+          if (@($sal1.warnings).Count -gt 0) { throw "saliency quiet baseline must have zero warnings" }
+          $null = Find-Rect $sal1 "sal:track"
+          if (Has-Key-Prefix $sal1 "sal:mark:") { throw "saliency quiet baseline must have zero wear marks" }
+          for ($k = 0; $k -le 17; $k++) {
+            $b = $sal1.elements | Where-Object { $_.key -eq "sal:block:$k" } | Select-Object -First 1
+            if ($null -eq $b) { throw "saliency quiet baseline missing block $k" }
+            if ([Math]::Abs($b.opacity - 1.0) -gt 0.001) { throw "saliency quiet baseline block $k must be 100% opacity" }
+            $pat = $sal1.elements | Where-Object { $_.key -eq "sal:patina:$k" } | Select-Object -First 1
+            if ($null -eq $pat -or $pat.opacity -gt 0.001) { throw "saliency quiet baseline block $k must have zero patina" }
+          }
+
+          $sal2 = Read-Tree "verification/out/sal_02_gptsm.tree.json"
+          if (@($sal2.warnings).Count -gt 0) { throw "saliency GP-TSM capture must have zero warnings" }
+          $s2b0 = $sal2.elements | Where-Object { $_.key -eq "sal:block:0" } | Select-Object -First 1
+          $s2b6 = $sal2.elements | Where-Object { $_.key -eq "sal:block:6" } | Select-Object -First 1
+          $s2b9 = $sal2.elements | Where-Object { $_.key -eq "sal:block:9" } | Select-Object -First 1
+          if ($s2b0.opacity -lt 0.99 -or $s2b9.opacity -lt 0.99) { throw "saliency GP-TSM topic sentences must stay at full contrast" }
+          if ([Math]::Abs($s2b6.opacity - 0.415) -gt 0.01) { throw "saliency GP-TSM low-saliency block 6 must dim to its 41.5% target" }
+          for ($k = 0; $k -le 17; $k++) {
+            $b = $sal2.elements | Where-Object { $_.key -eq "sal:block:$k" } | Select-Object -First 1
+            if ($b.opacity -lt 0.35 -or $b.opacity -gt 1.001) { throw "saliency GP-TSM block $k opacity out of legible range" }
+            $r1 = Find-Rect $sal1 "sal:block:$k"
+            $r2 = Find-Rect $sal2 "sal:block:$k"
+            for ($i = 0; $i -lt 4; $i++) {
+              if ([Math]::Abs($r1[$i] - $r2[$i]) -gt 0.01) { throw "saliency GP-TSM shifted layout of block $k" }
+            }
+          }
+
+          $sal3 = Read-Tree "verification/out/sal_03_wear_track.tree.json"
+          if (@($sal3.warnings).Count -gt 0) { throw "saliency wear capture must have zero warnings" }
+          $t3 = Find-Rect $sal3 "sal:track"
+          $marks3 = @($sal3.elements | Where-Object { $_.key -match '^sal:mark:[0-9]+$' })
+          if ($marks3.Count -ne 5) { throw "saliency wear capture must emit marks for blocks 2,3,4,5,12" }
+          $markKeys = @($marks3 | ForEach-Object { $_.key } | Sort-Object)
+          if (($markKeys -join ",") -ne "sal:mark:12,sal:mark:2,sal:mark:3,sal:mark:4,sal:mark:5") { throw "saliency wear mark set mismatch: $($markKeys -join ",")" }
+          $sortedMarks = @($marks3 | Sort-Object { $_.rect[1] })
+          foreach ($m in $sortedMarks) {
+            $r = $m.rect
+            if ($r[0] -lt ($t3[0] - 0.01) -or ($r[0] + $r[2]) -gt ($t3[0] + $t3[2] + 0.01)) { throw "saliency mark $($m.key) exceeds track width" }
+            if ($r[1] -lt ($t3[1] - 0.01) -or ($r[1] + $r[3]) -gt ($t3[1] + $t3[3] + 0.01)) { throw "saliency mark $($m.key) exceeds track bounds" }
+          }
+          for ($j = 1; $j -lt $sortedMarks.Count; $j++) {
+            $prev = $sortedMarks[$j - 1].rect
+            $cur = $sortedMarks[$j].rect
+            if ($cur[1] + 0.05 -lt ($prev[1] + $prev[3])) { throw "saliency scrollbar marks overlap out of order at $($sortedMarks[$j].key)" }
+          }
+          if (-not (Has-Key $sal3 "sal:mark:2:read") -or (Has-Key $sal3 "sal:mark:2:edit")) { throw "saliency block 2 must have read wear only" }
+          if (-not (Has-Key $sal3 "sal:mark:4:read") -or -not (Has-Key $sal3 "sal:mark:4:edit")) { throw "saliency block 4 must have both read and edit ticks" }
+          if (-not (Has-Key $sal3 "sal:mark:12:edit") -or (Has-Key $sal3 "sal:mark:12:read")) { throw "saliency block 12 must have edit wear only" }
+          foreach ($k in @(2, 3, 4, 5, 12)) {
+            $pat = $sal3.elements | Where-Object { $_.key -eq "sal:patina:$k" } | Select-Object -First 1
+            if ($null -eq $pat -or $pat.opacity -le 0.05) { throw "saliency worn block $k missing margin patina bar" }
+          }
+          foreach ($k in @(0, 1, 6, 9)) {
+            $pat = $sal3.elements | Where-Object { $_.key -eq "sal:patina:$k" } | Select-Object -First 1
+            if ($null -eq $pat -or $pat.opacity -gt 0.001) { throw "saliency unworn block $k must not show patina" }
+          }
+
+          $sal4 = Read-Tree "verification/out/sal_04_focus_reveal.tree.json"
+          if (@($sal4.warnings).Count -gt 0) { throw "saliency focus capture must have zero warnings" }
+          $f6 = $sal4.elements | Where-Object { $_.key -eq "sal:block:6" } | Select-Object -First 1
+          $f7 = $sal4.elements | Where-Object { $_.key -eq "sal:block:7" } | Select-Object -First 1
+          if ($f6.opacity -lt 0.99) { throw "saliency focus reveal must restore block 6 to 100% contrast" }
+          if ($f7.opacity -ge 0.99 -or $f7.opacity -lt 0.35) { throw "saliency focus reveal must keep non-focused low-saliency block 7 modulated and legible" }
+          for ($k = 0; $k -le 17; $k++) {
+            $r1 = Find-Rect $sal1 "sal:block:$k"
+            $r4 = Find-Rect $sal4 "sal:block:$k"
+            for ($i = 0; $i -lt 4; $i++) {
+              if ([Math]::Abs($r1[$i] - $r4[$i]) -gt 0.01) { throw "saliency focus reveal shifted layout of block $k" }
+            }
+          }
 
       - name: Upload headless artifacts
         if: always()

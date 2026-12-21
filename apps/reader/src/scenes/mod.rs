@@ -35,6 +35,7 @@ pub struct ReaderState {
     pub fold_lab: fold::FoldLabState,
     pub gloss_lab: gloss::GlossLabState,
     pub pipeline_lab: pipeline::PipelineLabState,
+    pub saliency_lab: saliency::SaliencyLabState,
 }
 
 impl Default for ReaderState {
@@ -67,6 +68,7 @@ impl Default for ReaderState {
             fold_lab: fold::FoldLabState::default(),
             gloss_lab: gloss::GlossLabState::default(),
             pipeline_lab: pipeline::PipelineLabState::default(),
+            saliency_lab: saliency::SaliencyLabState::default(),
         }
     }
 }
@@ -84,6 +86,7 @@ pub fn poll(s: &mut ReaderState, t_sec: f64, tx: &mut Tx) -> bool {
         SceneId::Fold => fold::poll(s, t_sec, tx),
         SceneId::Gloss => gloss::poll(s, t_sec, tx),
         SceneId::Pipeline => pipeline::poll(s, t_sec, tx),
+        SceneId::Saliency => saliency::poll(s, t_sec, tx),
         _ => false,
     }
 }
@@ -93,6 +96,7 @@ pub fn on_key(s: &mut ReaderState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         SceneId::Fold => fold::on_key(s, ev, tx),
         SceneId::Gloss => gloss::on_key(s, ev, tx),
         SceneId::Pipeline => pipeline::on_key(s, ev, tx),
+        SceneId::Saliency => saliency::on_key(s, ev, tx),
         _ => false,
     }
 }

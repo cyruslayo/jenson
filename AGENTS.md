@@ -29,6 +29,7 @@
   - `bolero-smoke`: `cargo test --workspace --exclude reader --exclude doc-ingest --exclude vault-store`.
   - **Kani vs. `bolero` split:** Kani proves bounds, overflow freedom, canonical-structure, and exact bijection invariants (avoiding double-call symbolic division harnesses); `bolero` covers relational monotonicity, differential oracles, and full `i64`/`i128` domain equivalence.
   - **Kani helper playbook:** Prefer streaming state-machine helpers (e.g., `MarginStacker`) shared by production and Kani proofs over stack arrays `[T; N]` to avoid CBMC heap multiplexers.
+  - For bounded fixed-point ratios (e.g., `0..=10_000` bps), prefer fixed branchless quotient extraction verified against a `u128` `bolero` oracle over `u128` division loops so CBMC avoids 128-bit divider blowup.
   - `rune-headless`: Windows `--snap`/`--tree` for `--scene smoke` and `--scene fold`, uploading `verification/out/` artifacts.
 
 ## Rune Headless CLI Quick Reference (rev `c0dd5bae36d5f76eb437ba91a6dd8d1763adcf47`)

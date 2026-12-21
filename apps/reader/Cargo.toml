@@ -10,6 +10,7 @@ core-units.workspace = true
 doc-fold.workspace = true
 doc-ingest.workspace = true
 fluid-gloss.workspace = true
+read-wear.workspace = true
 reader-pipeline.workspace = true
 vault-store.workspace = true
 rune = { workspace = true, features = [
