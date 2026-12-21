@@ -1,5 +1,5 @@
 use alloc::vec::Vec;
-use core_units::{ExpandedY, FoldId, GlossId, ScreenY, SubPx};
+use core_units::{BaseY, ExpandedY, FoldId, GlossId, ScreenY, SubPx};
 use doc_fold::{BlockSpan, FoldLayout, SegmentKind};
 use fluid_gloss::{BaseBlockSpan, GlossConfig, GlossLayout, ResolvedPlacement};
 
@@ -165,6 +165,29 @@ pub(crate) fn fold_summary_slot(
         i += 1;
     }
     None
+}
+
+/// Lean BaseY -> ScreenY projection for an unfolded, gloss-free document.
+///
+/// Matches the materialized GlossLayout + FoldLayout composition exactly: identity
+/// inside the document span clamped to `[0, total_expanded_h]`, and `ScreenY(0)`
+/// for an empty document. Shared by commit's projection fast path and Kani.
+pub(crate) fn unfolded_base_to_screen(blocks: &[BaseBlockSpan], y: BaseY) -> ScreenY {
+    if blocks.is_empty() {
+        return ScreenY(SubPx(0));
+    }
+    let origin = blocks[0].y0.0;
+    let last = blocks[blocks.len() - 1];
+    let last_h = if last.height.0 < 0 { 0 } else { last.height.0 };
+    let end_y = last.y0.0.0.saturating_add(last_h);
+    let total = end_y.saturating_sub(origin.0).max(0);
+    if y.0.0 <= origin.0 {
+        return ScreenY(SubPx(0));
+    }
+    if y.0.0 >= end_y {
+        return ScreenY(SubPx(total));
+    }
+    ScreenY(SubPx(y.0.0.saturating_sub(origin.0)))
 }
 
 /// Project every absorbed block into its folded ScreenY span `(y0, height)`.

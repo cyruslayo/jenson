@@ -108,11 +108,13 @@ impl PipelineState {
         anchor_block: Option<BlockId>,
     ) -> PipelineCommitResult {
         let anchor_idx = anchor_block.and_then(|id| blocks.iter().position(|b| b.id == id));
-        let before_y =
-            anchor_idx.map(|idx| self.layout(blocks, cfg).base_to_screen(blocks[idx].y0));
+        let before_y = anchor_idx.map(|idx| {
+            self.project_base_to_screen(blocks, cfg, blocks[idx].y0)
+        });
         let (gloss_result, fold_focus_block) = self.apply_op(blocks, cfg, op);
-        let after_y =
-            anchor_idx.map(|idx| self.layout(blocks, cfg).base_to_screen(blocks[idx].y0));
+        let after_y = anchor_idx.map(|idx| {
+            self.project_base_to_screen(blocks, cfg, blocks[idx].y0)
+        });
         let scroll_delta = match (before_y, after_y) {
             (Some(before), Some(after)) => SubPx(after.0.0.saturating_sub(before.0.0)),
             _ => SubPx(0),
@@ -141,6 +143,31 @@ impl PipelineState {
         let fold_active = self.fold.step(dt);
         let wear_active = self.wear.step(dt);
         gloss_active | fold_active | wear_active
+    }
+
+    /// Apply a read-wear operation to the orthogonal wear state (shared with the
+    /// Stage 2 geometry-orthogonality proof).
+    pub(crate) fn apply_wear(&mut self, op: WearOp) {
+        self.wear.commit(op);
+    }
+
+    /// Lean BaseY -> ExpandedY -> ScreenY projection without materializing wear
+    /// styles, placements, scrollbar marks, or anchors. Shared by commit's scroll
+    /// delta path and the Stage 2 geometry-orthogonality proof.
+    pub(crate) fn project_base_to_screen(
+        &self,
+        blocks: &[BaseBlockSpan],
+        cfg: &PipelineConfig,
+        y: BaseY,
+    ) -> ScreenY {
+        if self.gloss.entries().is_empty() && self.fold.folds().is_empty() {
+            return crate::compose::unfolded_base_to_screen(blocks, y);
+        }
+        let gloss_layout = self.gloss.layout(blocks, &cfg.gloss);
+        let expanded = gloss_layout.base_to_expanded(y);
+        let absorbed = absorb_block_spans(blocks, &gloss_layout);
+        let fold_layout = self.fold.layout(&absorbed, &cfg.fold);
+        fold_layout.expanded_to_screen(expanded)
     }
 
     /// Materialize the single-pass composed layout (BaseY -> ExpandedY -> ScreenY)
@@ -273,7 +300,7 @@ impl PipelineState {
                 (None, res.focus_block)
             }
             PipelineOp::Wear(wear_op) => {
-                self.wear.commit(wear_op);
+                self.apply_wear(wear_op);
                 (None, None)
             }
             PipelineOp::FoldToHighInterest {
@@ -310,7 +337,7 @@ impl PipelineState {
                     fold_focus_block = res.focus_block;
                 }
                 if let Some(wear_op) = wear {
-                    self.wear.commit(wear_op);
+                    self.apply_wear(wear_op);
                 }
                 (gloss_result, fold_focus_block)
             }

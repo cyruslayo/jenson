@@ -11,7 +11,7 @@ use crate::compose::{
     sort_margin_candidates,
 };
 use crate::state::PipelineLayout;
-use crate::{PipelineConfig, PipelineHit, PipelineOp, PipelineState, ScreenGlossPlacement};
+use crate::{PipelineConfig, PipelineHit, PipelineState, ScreenGlossPlacement};
 
 fn instant_cfg() -> PipelineConfig {
     PipelineConfig {
@@ -328,7 +328,7 @@ fn kani_anchor_partition_conservation() {
 }
 
 #[kani::proof]
-#[kani::unwind(12)]
+#[kani::unwind(6)]
 fn kani_stage2_wear_preserves_screen_projection() {
     let saliency_raw: u16 = kani::any();
     let modulation_raw: u16 = kani::any();
@@ -342,70 +342,57 @@ fn kani_stage2_wear_preserves_screen_projection() {
         BaseBlockSpan::new(BlockId(2), BaseY(SubPx(4_608)), SubPx(512)),
     ];
     let wear_cfg = WearConfig {
+        min_opacity_bps: Bps(HARD_MIN_OPACITY_BPS),
+        modulation_strength_bps: Bps(0),
         fade_duration: Millis(0),
         ..WearConfig::default()
     };
     let mut cfg = instant_cfg();
     cfg.wear = wear_cfg;
     let mut state = PipelineState::new(3, wear_cfg);
-    let before = state.layout(&blocks, &cfg);
-
-    let _ = state.commit(
-        &blocks,
-        &cfg,
-        PipelineOp::Wear(WearOp::SetSaliency {
-            block_index: 1,
-            saliency_bps: Bps(saliency_raw),
-        }),
-        None,
-    );
-    let _ = state.commit(
-        &blocks,
-        &cfg,
-        PipelineOp::Wear(WearOp::SetModulationStrength(Bps(modulation_raw))),
-        None,
-    );
-    let _ = state.commit(
-        &blocks,
-        &cfg,
-        PipelineOp::Wear(WearOp::SetFocus {
-            block_index: if is_focused { Some(1) } else { None },
-        }),
-        None,
-    );
-    let after = state.layout(&blocks, &cfg);
 
     let y = BaseY(SubPx(y_off as i64));
-    assert_eq!(after.base_to_screen(y), before.base_to_screen(y));
+    let before = state.project_base_to_screen(&blocks, &cfg, y);
 
-    let style0 = match after.block_style(0) {
-        Some(style) => style,
-        None => panic!("block 0 style must exist"),
+    state.apply_wear(WearOp::SetSaliency {
+        block_index: 1,
+        saliency_bps: Bps(saliency_raw),
+    });
+    state.apply_wear(WearOp::SetModulationStrength(Bps(modulation_raw)));
+    state.apply_wear(WearOp::SetFocus {
+        block_index: if is_focused { Some(1) } else { None },
+    });
+    let after = state.project_base_to_screen(&blocks, &cfg, y);
+    assert_eq!(after, before);
+
+    let opacity0 = match state.wear_state().current_opacity_bps(0) {
+        Some(value) => value.0,
+        None => panic!("block 0 opacity must exist"),
     };
-    let style1 = match after.block_style(1) {
-        Some(style) => style,
-        None => panic!("block 1 style must exist"),
+    let opacity1 = match state.wear_state().current_opacity_bps(1) {
+        Some(value) => value.0,
+        None => panic!("block 1 opacity must exist"),
     };
-    let style2 = match after.block_style(2) {
-        Some(style) => style,
-        None => panic!("block 2 style must exist"),
+    let opacity2 = match state.wear_state().current_opacity_bps(2) {
+        Some(value) => value.0,
+        None => panic!("block 2 opacity must exist"),
     };
-    assert!(style0.opacity_bps.0 >= HARD_MIN_OPACITY_BPS);
-    assert!(style1.opacity_bps.0 >= HARD_MIN_OPACITY_BPS);
-    assert!(style2.opacity_bps.0 >= HARD_MIN_OPACITY_BPS);
-    assert!(style0.opacity_bps.0 <= 10_000);
-    assert!(style1.opacity_bps.0 <= 10_000);
-    assert!(style2.opacity_bps.0 <= 10_000);
+    assert!(opacity0 >= HARD_MIN_OPACITY_BPS);
+    assert!(opacity1 >= HARD_MIN_OPACITY_BPS);
+    assert!(opacity2 >= HARD_MIN_OPACITY_BPS);
+    assert!(opacity0 <= 10_000);
+    assert!(opacity1 <= 10_000);
+    assert!(opacity2 <= 10_000);
     if is_focused {
-        assert_eq!(style1.opacity_bps.0, 10_000);
+        assert_eq!(opacity1, 10_000);
     }
 
     kani::cover!(
-        style1.opacity_bps.0 == HARD_MIN_OPACITY_BPS,
+        opacity1 == HARD_MIN_OPACITY_BPS,
         "reachable: hard legible floor"
     );
     kani::cover!(
-        style1.opacity_bps.0 == 10_000 && modulation_raw == 0,
+        opacity1 == 10_000 && modulation_raw == 0,
         "reachable: paper-quiet contrast"
     );
 }

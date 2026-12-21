@@ -1273,6 +1273,39 @@ fn edge_stage2_anchor_projection_edits_folds_and_orphans() {
 }
 
 #[test]
+fn edge_stage2_unfolded_projection_fast_path_matches_materialized_layout() {
+    let cfg = instant_cfg();
+    let mut blocks = blocks_from_heights_px(&[90, 120, 80, 110]);
+    for block in &mut blocks {
+        block.y0 = BaseY(block.y0.0.saturating_add(SubPx::from_px(37)));
+    }
+    let state = PipelineState::new(blocks.len(), cfg.wear);
+    let layout = state.layout(&blocks, &cfg);
+    let total = blocks
+        .last()
+        .map(|b| b.y0.0.0.saturating_add(b.height.0))
+        .unwrap_or(0);
+    for raw in [-100i64, 0, 1, total / 2, total - 1, total, total + 256] {
+        let y = BaseY(SubPx(raw));
+        assert_eq!(
+            state.project_base_to_screen(&blocks, &cfg, y),
+            layout.base_to_screen(y),
+            "lean unfolded projection must match materialized layout at {raw}"
+        );
+    }
+    let empty: [BaseBlockSpan; 0] = [];
+    let empty_state = PipelineState::new(0, cfg.wear);
+    let empty_layout = empty_state.layout(&empty, &cfg);
+    for raw in [-16i64, 0, 512] {
+        let y = BaseY(SubPx(raw));
+        assert_eq!(
+            empty_state.project_base_to_screen(&empty, &cfg, y),
+            empty_layout.base_to_screen(y)
+        );
+    }
+}
+
+#[test]
 fn edge_stage2_folded_anchor_counts_coexist_with_gloss_counts() {
     let heights = [100u16; 6];
     let blocks = blocks_from_heights_px(&heights);
