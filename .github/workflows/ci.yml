@@ -158,7 +158,7 @@ jobs:
         with:
           shared-key: rune-headless-windows
           cache-on-failure: true
-      - name: Run Rune headless smoke, fold, gloss, pipeline, and saliency scenes
+      - name: Run Rune headless smoke, fold, gloss, pipeline, saliency, and ui-m1 shell captures
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path verification/out | Out-Null
@@ -182,6 +182,10 @@ jobs:
           cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --scene saliency --script verification/fixtures/saliency_03_wear_track.script.json --snap verification/out/sal_03_wear_track.png --tree verification/out/sal_03_wear_track.tree.json --at 0.6 --size 1280x800
           cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --scene saliency --script verification/fixtures/saliency_04_focus_reveal.script.json --snap verification/out/sal_04_focus_reveal.png --tree verification/out/sal_04_focus_reveal.tree.json --at 0.6 --size 1280x800
           cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --scene saliency --script verification/fixtures/saliency_05_anim.script.json --strip verification/out/sal_05_anim.png --frames 6 --fps 30 --size 1280x800
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --snap verification/out/ui_m1_wide.png --tree verification/out/ui_m1_wide.tree.json --at 0.2 --size 1280x800
+          Set-Content -Path verification/out/ui_m1_scrolled.script.json -Encoding utf8 -Value '[{"t":0.05,"type":"wheel","x":640,"y":420,"dx":0,"dy":-150},{"t":0.10,"type":"wheel","x":640,"y":420,"dx":0,"dy":-150},{"t":0.15,"type":"wheel","x":640,"y":420,"dx":0,"dy":-150},{"t":0.20,"type":"wheel","x":640,"y":420,"dx":0,"dy":-150}]'
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --script verification/out/ui_m1_scrolled.script.json --snap verification/out/ui_m1_scrolled.png --tree verification/out/ui_m1_scrolled.tree.json --at 0.5 --size 1280x800
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --snap verification/out/ui_m1_narrow.png --tree verification/out/ui_m1_narrow.tree.json --at 0.2 --size 760x800
 
           $expected = @(
             "m0_smoke.png", "m0_smoke.json", "scene_fold.png", "scene_fold.json",
@@ -202,7 +206,10 @@ jobs:
             "sal_02_gptsm.png", "sal_02_gptsm.tree.json",
             "sal_03_wear_track.png", "sal_03_wear_track.tree.json",
             "sal_04_focus_reveal.png", "sal_04_focus_reveal.tree.json",
-            "sal_05_anim.png"
+            "sal_05_anim.png",
+            "ui_m1_wide.png", "ui_m1_wide.tree.json",
+            "ui_m1_scrolled.png", "ui_m1_scrolled.tree.json",
+            "ui_m1_narrow.png", "ui_m1_narrow.tree.json"
           )
           foreach ($f in $expected) {
             $p = "verification/out/$f"
@@ -478,6 +485,45 @@ jobs:
               if ([Math]::Abs($r1[$i] - $r4[$i]) -gt 0.01) { throw "saliency focus reveal shifted layout of block $k" }
             }
           }
+
+          $wide = Read-Tree "verification/out/ui_m1_wide.tree.json"
+          if (@($wide.warnings).Count -gt 0) { throw "ui_m1_wide must have zero warnings" }
+          if (@($wide.elements | Where-Object { $_.textCut -eq $true }).Count -gt 0) { throw "ui_m1_wide must have zero textCut warnings" }
+          foreach ($k in @("reader:topbar", "reader:title", "reader:progress", "reader:viewport", "reader:column", "reader:scrollbar", "reader:scroll-thumb", "reader:block:0", "reader:block:10")) { $null = Find-Rect $wide $k }
+          $wcol = Find-Rect $wide "reader:column"
+          if ($wcol[2] -gt 660.05) { throw "ui_m1_wide reading column exceeds 660px: $($wcol[2])" }
+          $wblocks = @($wide.elements | Where-Object { $_.key -match '^reader:block:\d+$' })
+          if ($wblocks.Count -lt 20) { throw "ui_m1_wide expected full sample paper blocks, got $($wblocks.Count)" }
+          if (@($wide.elements | Where-Object { $_.rect[0] -lt -0.05 -or ($_.rect[0] + $_.rect[2]) -gt 1280.05 }).Count -gt 0) { throw "ui_m1_wide has horizontal overflow" }
+          $wprog = $wide.elements | Where-Object { $_.key -eq "reader:progress" } | Select-Object -First 1
+          if ($wprog.label -notmatch '^0%$') { throw "ui_m1_wide progress must read 0%, got $($wprog.label)" }
+
+          $scrolled = Read-Tree "verification/out/ui_m1_scrolled.tree.json"
+          if (@($scrolled.warnings).Count -gt 0) { throw "ui_m1_scrolled must have zero warnings" }
+          if (@($scrolled.elements | Where-Object { $_.textCut -eq $true }).Count -gt 0) { throw "ui_m1_scrolled must have zero textCut warnings" }
+          $wb0 = Find-Rect $wide "reader:block:0"
+          $sb0 = Find-Rect $scrolled "reader:block:0"
+          $scrollDy = $wb0[1] - $sb0[1]
+          if ([Math]::Abs($scrollDy - 600.0) -gt 2.0) { throw "ui_m1_scrolled block 0 expected 600px upward delta, got $scrollDy" }
+          $wthumb = Find-Rect $wide "reader:scroll-thumb"
+          $sthum = Find-Rect $scrolled "reader:scroll-thumb"
+          $sbar = Find-Rect $scrolled "reader:scrollbar"
+          if ($sthum[1] -le $wthumb[1]) { throw "ui_m1_scrolled scroll thumb must move downward" }
+          if ($sthum[0] -lt ($sbar[0] - 0.01) -or ($sthum[0] + $sthum[2]) -gt ($sbar[0] + $sbar[2] + 0.01) -or $sthum[1] -lt ($sbar[1] - 0.01) -or ($sthum[1] + $sthum[3]) -gt ($sbar[1] + $sbar[3] + 0.01)) { throw "ui_m1_scrolled scroll thumb must remain inside the scrollbar rail" }
+          $sprog = $scrolled.elements | Where-Object { $_.key -eq "reader:progress" } | Select-Object -First 1
+          if ($sprog.label -notmatch '^(\d+)%$' -or [int]$Matches[1] -le 0) { throw "ui_m1_scrolled progress must increase above 0%, got $($sprog.label)" }
+
+          $narrow = Read-Tree "verification/out/ui_m1_narrow.tree.json"
+          if (@($narrow.warnings).Count -gt 0) { throw "ui_m1_narrow must have zero warnings" }
+          if (@($narrow.elements | Where-Object { $_.textCut -eq $true }).Count -gt 0) { throw "ui_m1_narrow must have zero textCut warnings" }
+          $ncol = Find-Rect $narrow "reader:column"
+          if ($ncol[2] -gt 660.05) { throw "ui_m1_narrow reading column exceeds 660px: $($ncol[2])" }
+          $nblocks = @($narrow.elements | Where-Object { $_.key -match '^reader:block:\d+$' })
+          if ($nblocks.Count -lt 20) { throw "ui_m1_narrow expected full sample paper blocks, got $($nblocks.Count)" }
+          foreach ($b in $nblocks) {
+            if ($b.rect[0] -lt -0.05 -or ($b.rect[0] + $b.rect[2]) -gt 760.05) { throw "ui_m1_narrow block $($b.key) overflows 760px viewport: $($b.rect -join ',')" }
+          }
+          if (@($narrow.elements | Where-Object { $_.rect[0] -lt -0.05 -or ($_.rect[0] + $_.rect[2]) -gt 760.05 }).Count -gt 0) { throw "ui_m1_narrow has horizontal overflow" }
 
       - name: Upload headless artifacts
         if: always()
