@@ -643,18 +643,18 @@ fn cite_colors(tier: CiteTier) -> (Color, Color, Color) {
 }
 
 fn cue_style(cue: &CueSpec) -> (String, Color, Color, Color) {
-    if let Some(ref_id) = cue.citation_ref {
-        if let Some(meta) = citation_meta(ref_id) {
-            let tier = cite_tier(meta.signal);
-            let (fill, border, color) = cite_colors(tier);
-            let label = format!(
-                "[{}] {} · {}",
-                meta.ref_id,
-                meta.valence.label(),
-                tier_label(tier)
-            );
-            return (label, fill, border, color);
-        }
+    if let Some(ref_id) = cue.citation_ref
+        && let Some(meta) = citation_meta(ref_id)
+    {
+        let tier = cite_tier(meta.signal);
+        let (fill, border, color) = cite_colors(tier);
+        let label = format!(
+            "[{}] {} · {}",
+            meta.ref_id,
+            meta.valence.label(),
+            tier_label(tier)
+        );
+        return (label, fill, border, color);
     }
     (
         format!("{} · {}", cue.glyph, cue.caption),

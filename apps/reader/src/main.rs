@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod reader;
 mod scenes;
 
 use rune::AppSpec;
@@ -10,9 +11,9 @@ fn main() {
         poll: Some(scenes::poll),
         on_key: Some(scenes::on_key),
         ..AppSpec::new(
-            "Fluid Reader (M0)",
+            "Jenson Reader",
             (1280.0, 800.0),
-            scenes::ReaderState::default,
+            reader::init_app,
             scenes::view,
         )
     });

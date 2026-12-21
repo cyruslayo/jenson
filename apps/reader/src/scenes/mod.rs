@@ -14,6 +14,7 @@ pub const SMOKE_MD: &str = include_str!("../../../../verification/fixtures/m0_sm
 pub enum SceneId {
     #[default]
     Smoke,
+    Reader,
     Fold,
     Gloss,
     Pipeline,
@@ -32,6 +33,7 @@ pub struct SmokeBlock {
 pub struct ReaderState {
     pub scene: SceneId,
     pub blocks: Vec<SmokeBlock>,
+    pub reader: crate::reader::ReaderShell,
     pub fold_lab: fold::FoldLabState,
     pub gloss_lab: gloss::GlossLabState,
     pub pipeline_lab: pipeline::PipelineLabState,
@@ -65,6 +67,7 @@ impl Default for ReaderState {
         Self {
             scene: SceneId::Smoke,
             blocks,
+            reader: crate::reader::ReaderShell::default(),
             fold_lab: fold::FoldLabState::default(),
             gloss_lab: gloss::GlossLabState::default(),
             pipeline_lab: pipeline::PipelineLabState::default(),
@@ -73,7 +76,9 @@ impl Default for ReaderState {
     }
 }
 
-pub const SCENES: &[(&str, fn(&mut ReaderState))] = &[
+pub type SceneEnter = fn(&mut ReaderState);
+
+pub const SCENES: &[(&str, SceneEnter)] = &[
     ("smoke", smoke::enter),
     ("fold", fold::enter),
     ("gloss", gloss::enter),
@@ -83,6 +88,7 @@ pub const SCENES: &[(&str, fn(&mut ReaderState))] = &[
 
 pub fn poll(s: &mut ReaderState, t_sec: f64, tx: &mut Tx) -> bool {
     match s.scene {
+        SceneId::Reader => crate::reader::poll(s),
         SceneId::Fold => fold::poll(s, t_sec, tx),
         SceneId::Gloss => gloss::poll(s, t_sec, tx),
         SceneId::Pipeline => pipeline::poll(s, t_sec, tx),
@@ -93,6 +99,7 @@ pub fn poll(s: &mut ReaderState, t_sec: f64, tx: &mut Tx) -> bool {
 
 pub fn on_key(s: &mut ReaderState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     match s.scene {
+        SceneId::Reader => crate::reader::on_key(s, ev, tx),
         SceneId::Fold => fold::on_key(s, ev, tx),
         SceneId::Gloss => gloss::on_key(s, ev, tx),
         SceneId::Pipeline => pipeline::on_key(s, ev, tx),
@@ -103,6 +110,7 @@ pub fn on_key(s: &mut ReaderState, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
 pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
     match s.scene {
+        SceneId::Reader => crate::reader::view(s, cx),
         SceneId::Smoke => smoke::view(s, cx),
         SceneId::Fold => fold::view(s, cx),
         SceneId::Gloss => gloss::view(s, cx),
