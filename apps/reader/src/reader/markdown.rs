@@ -77,9 +77,10 @@ impl InlineBuilder {
                 span = span.italic();
             }
             if style.code {
+                let optical = ((self.base_size * 0.86) * 2.0).round() / 2.0;
                 span = span
                     .mono()
-                    .size((self.base_size * 0.86).clamp(12.0, 28.0))
+                    .size(optical.clamp(12.0, 28.0))
                     .bg(code_bg(), 2.5);
             }
             self.spans.push(span);
@@ -454,9 +455,9 @@ pub fn parse_markdown(source: &str) -> Vec<Block> {
 
         if let Some((level, content)) = heading_info(line) {
             let base_size = match level {
-                1 => 28.0,
-                2 => 21.0,
-                _ => 17.5,
+                1 => 30.0,
+                2 => 22.0,
+                _ => 18.0,
             };
             let inline = parse_inline(content, base_size);
             blocks.push(Block {
@@ -491,7 +492,7 @@ pub fn parse_markdown(source: &str) -> Vec<Block> {
                     return;
                 }
                 let joined = para.join(" ");
-                let inline = parse_inline(&joined, 16.5);
+                let inline = parse_inline(&joined, 17.0);
                 blocks.push(Block {
                     kind: BlockKind::Quote,
                     label: inline.plain.clone(),
@@ -551,7 +552,7 @@ pub fn parse_markdown(source: &str) -> Vec<Block> {
             i += 1;
         }
         let joined = para_lines.join(" ");
-        let inline = parse_inline(&joined, 17.0);
+        let inline = parse_inline(&joined, 18.0);
         if !inline.plain.trim().is_empty() {
             blocks.push(Block {
                 kind: BlockKind::Paragraph,
@@ -696,6 +697,14 @@ mod tests {
         assert!(!blocks[0].label.contains(" [12]"));
         assert_eq!(blocks[1].label, "See arr[1] and x [2].");
         assert_eq!(blocks[2].text, "value [3]");
+    }
+
+    #[test]
+    fn inline_code_keeps_optical_size_for_body_prose() {
+        let blocks = parse_markdown("Prose with `code` here.");
+        assert_eq!(blocks[0].spans.len(), 1);
+        assert!(blocks[0].spans[0].mono);
+        assert_eq!(blocks[0].spans[0].size, Some(15.5));
     }
 
     #[test]

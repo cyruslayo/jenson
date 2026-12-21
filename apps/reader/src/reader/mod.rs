@@ -92,6 +92,9 @@ pub fn hairline() -> Color {
 pub fn code_bg() -> Color {
     Color::srgb(0xF2EFE9)
 }
+pub fn code_border() -> Color {
+    Color::srgb(0xE5DFD3)
+}
 pub fn quote_ink() -> Color {
     Color::srgb(0x3D3933)
 }
@@ -343,6 +346,30 @@ pub struct ReaderShell {
     pub scroll_y: f32,
     pub last_metrics: ScrollMetrics,
     pub metrics: Rc<Cell<ScrollMetrics>>,
+    /// True when `block 0` is an H1: the running title stays suppressed until it scrolls past.
+    pub leading_h1: bool,
+    /// Document-space bottom of the opening H1 (window y + scroll offset), measured by layout.
+    pub h1_bottom_doc: f32,
+}
+
+/// Whether the uppercase running title should be shown for the current scroll state.
+///
+/// Documents without a leading H1 show it from offset 0. With a leading H1, it is suppressed
+/// while any part of the H1 is still visible below the 40 px top bar and revealed once the H1's
+/// bottom edge has scrolled to or above the top bar.
+pub fn running_title_visible(leading_h1: bool, scroll_y: f32, h1_bottom_doc: f32) -> bool {
+    if !leading_h1 {
+        return true;
+    }
+    if !h1_bottom_doc.is_finite() || h1_bottom_doc <= 0.0 {
+        return false;
+    }
+    let s = if scroll_y.is_finite() {
+        scroll_y.max(0.0)
+    } else {
+        0.0
+    };
+    s + TOPBAR_H >= h1_bottom_doc - 0.01
 }
 
 impl Default for ReaderShell {
@@ -364,6 +391,8 @@ impl ReaderShell {
             scroll_y: 0.0,
             last_metrics: ScrollMetrics::default(),
             metrics: Rc::new(Cell::new(ScrollMetrics::default())),
+            leading_h1: false,
+            h1_bottom_doc: 0.0,
         }
     }
 
@@ -398,6 +427,7 @@ impl ReaderShell {
             .find_map(|block| (block.heading_level() == Some(1)).then(|| block.label.clone()))
             .filter(|t| !t.trim().is_empty())
             .unwrap_or_else(|| Self::fallback_title(name));
+        let leading_h1 = matches!(blocks.first().map(|b| &b.kind), Some(BlockKind::Heading(1)));
         Self {
             blocks,
             title,
@@ -405,6 +435,8 @@ impl ReaderShell {
             scroll_y: 0.0,
             last_metrics: ScrollMetrics::default(),
             metrics: Rc::new(Cell::new(ScrollMetrics::default())),
+            leading_h1,
+            h1_bottom_doc: 0.0,
         }
     }
 
@@ -439,6 +471,17 @@ impl ReaderShell {
             Self::from_path(Path::new(arg))
         } else {
             Self::bundled()
+        }
+    }
+
+    /// Records the opening H1's document-space bottom from its laid-out window rect.
+    pub fn record_h1_layout(&mut self, rect: [f32; 4]) {
+        if !self.leading_h1 {
+            return;
+        }
+        let bottom = rect[1] + rect[3] + self.scroll_y;
+        if bottom.is_finite() && (bottom - self.h1_bottom_doc).abs() > 0.5 {
+            self.h1_bottom_doc = bottom;
         }
     }
 
@@ -622,11 +665,12 @@ fn render_block(idx: usize, block: &Block, margin_top: f32, margin_bottom: f32) 
             .padding(14.0)
             .radius(6.0)
             .fill(code_bg())
+            .border(1.0, code_border())
             .role("code")
             .label(block.label.clone())
             .child(
                 text(block.text.as_str())
-                    .font(TextStyle::new(15.5, 400.0).mono().lh(24.0))
+                    .font(TextStyle::new(14.5, 400.0).mono().lh(22.0))
                     .color(ink())
                     .wrap()
                     .wrap_anywhere()
@@ -700,6 +744,29 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
     let topbar_left = geom.page_pad;
     let topbar_right = (win_w - (geom.page_pad + geom.column_w)).max(0.0);
     let title_tracking = HEADER_FONT_SIZE * HEADER_TRACKING_EM;
+    let show_header_title = running_title_visible(
+        shell.leading_h1,
+        shell.scroll_y,
+        shell.h1_bottom_doc,
+    );
+    let mut title_slot = row()
+        .key("reader:title")
+        .w(title_w)
+        .h(16.0)
+        .items_center()
+        .label(shell.title.clone());
+    if show_header_title {
+        title_slot = title_slot.child(
+            text(shell.title.as_str())
+                .key("reader:header:title")
+                .font(header_sans_font(500.0, 16.0).tracking(title_tracking))
+                .text_case(TextCase::Uppercase)
+                .color(secondary_ink())
+                .w(title_w)
+                .truncate()
+                .label(shell.title.clone()),
+        );
+    }
 
     let topbar = row()
         .key("reader:topbar")
@@ -712,16 +779,7 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
         .justify_between()
         .fill(paper())
         .border_sides([0.0, 0.0, 1.0, 0.0], hairline())
-        .child(
-            text(shell.title.as_str())
-                .key("reader:title")
-                .font(header_sans_font(500.0, 16.0).tracking(title_tracking))
-                .text_case(TextCase::Uppercase)
-                .color(secondary_ink())
-                .w(title_w)
-                .truncate()
-                .label(shell.title.clone()),
-        )
+        .child(title_slot)
         .child(
             row()
                 .key("reader:progress")
@@ -759,7 +817,13 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
         } else {
             (top - prev_bottom).max(0.0)
         };
-        column = column.child(render_block(idx, block, effective_top, bottom));
+        let mut block_el = render_block(idx, block, effective_top, bottom);
+        if idx == 0 && shell.leading_h1 {
+            block_el = block_el.on_layout(|st: &mut ReaderState, rect: [f32; 4]| {
+                st.reader.record_h1_layout(rect);
+            });
+        }
+        column = column.child(block_el);
         prev_bottom = bottom;
     }
     let content_row = row().w_full().pl(geom.page_pad).child(column);
@@ -1041,6 +1105,12 @@ mod tests {
         assert_eq!(progress.label.as_deref(), Some("0%"));
         let title = els.iter().find(|e| e.key.as_deref() == Some("reader:title")).expect("title");
         assert!(title.label.as_deref().unwrap_or("").contains("Margin as a Medium"));
+        assert!(
+            els.iter().all(|e| e.key.as_deref() != Some("reader:header:title")),
+            "running title must be suppressed while the opening H1 is visible"
+        );
+        let topbar = els.iter().find(|e| e.key.as_deref() == Some("reader:topbar")).expect("topbar");
+        assert_eq!(topbar.rect[3], TOPBAR_H);
         assert!(!els.iter().any(|e| e.text_cut), "default shell must not cut text");
         let block_count = els
             .iter()
@@ -1101,21 +1171,8 @@ mod tests {
 
         let code = style_for("∑_{i=1}");
         assert_eq!(code.family.as_deref(), Some(DEFAULT_MONO_FAMILY));
-        assert_eq!(code.size, 15.5);
-        assert_eq!(code.line_height, 24.0);
-
-        let title = els.iter().find(|e| e.key.as_deref() == Some("reader:title")).expect("title");
-        let title_style = title.text_style.clone().expect("title style");
-        assert_eq!(title_style.family.as_deref(), Some(HEADER_SANS_FAMILY));
-        assert_eq!(title_style.size, 12.0);
-        assert_eq!(title_style.weight, 500.0);
-        assert!((title_style.tracking - 0.96).abs() < 0.01, "tracking = +0.08em at 12px");
-        assert!(
-            title
-                .text
-                .as_deref()
-                .is_some_and(|t| t.contains("Margin as a Medium"))
-        );
+        assert_eq!(code.size, 14.5);
+        assert_eq!(code.line_height, 22.0);
 
         let progress_text = els
             .iter()
@@ -1256,11 +1313,141 @@ mod tests {
             );
             assert!(!block.text_cut, "block text must not be cut at 520px");
         }
-        assert!(!els.iter().any(|e| e.text_cut && e.key.as_deref() != Some("reader:title")),
-            "only the running header title may ellipsize at 520px");
+        assert!(
+            els.iter().all(|e| e.key.as_deref() != Some("reader:header:title")),
+            "running title stays suppressed over the opening H1 at 520px"
+        );
+        assert!(
+            !els.iter().any(|e| e.text_cut),
+            "520px layout must not cut any text while the running title is suppressed"
+        );
         assert!(
             !els.iter().any(|e| e.rect[0] < -0.01 || e.rect[0] + e.rect[2] > 520.05),
             "520px layout must have zero horizontal overflow"
         );
+    }
+
+    #[test]
+    fn running_title_suppressed_at_top_and_revealed_past_opening_h1() {
+        let mut rt = render_reader(ReaderShell::bundled(), (1280.0, 800.0));
+        assert!(rt.state.reader.leading_h1, "sample paper starts with H1");
+        for _ in 0..2 {
+            rt.frame(1.0 / 60.0);
+        }
+        let els = rt.elements();
+        assert!(
+            els.iter().all(|e| e.key.as_deref() != Some("reader:header:title")),
+            "running title must be suppressed at 0% over the opening H1"
+        );
+        assert!(els.iter().any(|e| e.key.as_deref() == Some("reader:title")));
+        let progress = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some("reader:progress"))
+            .expect("progress folio");
+        assert_eq!(progress.label.as_deref(), Some("0%"));
+        let topbar = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some("reader:topbar"))
+            .expect("topbar");
+        let progress_rect = progress.rect;
+        assert_eq!(topbar.rect[3], TOPBAR_H);
+
+        // Scrolling 100 px leaves the H1's bottom below the top bar: still suppressed.
+        rt.wheel_event(WheelEvent::new(0.0, -100.0).at(640.0, 420.0));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.elements()
+                .iter()
+                .all(|e| e.key.as_deref() != Some("reader:header:title")),
+            "running title remains suppressed while part of H1 is below the top bar"
+        );
+
+        // Scroll past the H1 bottom (118 px for the sample at 1280 px wide).
+        rt.wheel_event(WheelEvent::new(0.0, -60.0).at(640.0, 420.0));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        let els = rt.elements();
+        let header = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some("reader:header:title"))
+            .expect("running title must reveal after H1 scrolls past top bar");
+        assert!(header.label.as_deref().unwrap_or("").contains("Margin as a Medium"));
+        let style = header.text_style.clone().expect("header text style");
+        assert_eq!(style.family.as_deref(), Some(HEADER_SANS_FAMILY));
+        assert_eq!(style.size, 12.0);
+        assert_eq!(style.weight, 500.0);
+        assert!((style.tracking - 0.96).abs() < 0.01, "tracking = +0.08em at 12px");
+        let topbar = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some("reader:topbar"))
+            .expect("topbar");
+        let progress = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some("reader:progress"))
+            .expect("progress folio");
+        assert_eq!(topbar.rect[3], TOPBAR_H, "topbar height must not shift");
+        assert_eq!(progress.rect, progress_rect, "progress folio must not shift");
+        assert_ne!(progress.label.as_deref(), Some("0%"));
+    }
+
+    #[test]
+    fn running_title_visible_at_top_without_leading_h1() {
+        let shell = ReaderShell::from_source("## Section\n\nBody text without a leading H1.\n", "article.md");
+        assert!(!shell.leading_h1);
+        let rt = render_reader(shell, (1280.0, 800.0));
+        let els = rt.elements();
+        let header = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some("reader:header:title"))
+            .expect("running title must be visible from 0% without a leading H1");
+        assert_eq!(header.label.as_deref(), Some("article.md"));
+        let progress = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some("reader:progress"))
+            .expect("progress folio");
+        assert_eq!(progress.label.as_deref(), Some("0%"));
+    }
+
+    #[test]
+    fn running_title_predicate_handles_threshold_and_missing_measure() {
+        assert!(running_title_visible(false, 0.0, 0.0));
+        assert!(!running_title_visible(true, 0.0, 0.0));
+        assert!(!running_title_visible(true, 0.0, 158.0));
+        assert!(!running_title_visible(true, 117.0, 158.0));
+        assert!(running_title_visible(true, 118.0, 158.0));
+        assert!(running_title_visible(true, 2740.0, 158.0));
+    }
+
+    #[test]
+    fn fenced_code_block_renders_three_clean_lines() {
+        let rt = render_reader(ReaderShell::bundled(), (1280.0, 800.0));
+        let els = rt.elements();
+        let code_block = els
+            .iter()
+            .find(|e| {
+                e.key.as_deref().is_some_and(|k| k.starts_with("reader:block:"))
+                    && e.label.as_deref().is_some_and(|l| l.starts_with("let max_scroll"))
+            })
+            .expect("implementation code block");
+        assert!(code_block.label.as_deref().unwrap().contains("let progress"));
+        assert!(
+            (code_block.rect[3] - 94.0).abs() < 0.05,
+            "3 lines * 22px leading + 28px padding = 94px, got {}",
+            code_block.rect[3]
+        );
+        assert!(!code_block.text_cut);
+        let code_text = els
+            .iter()
+            .find(|e| {
+                e.key.is_none()
+                    && e.text.as_deref().is_some_and(|t| t.starts_with("let max_scroll"))
+            })
+            .expect("code text");
+        let style = code_text.text_style.clone().expect("code style");
+        assert_eq!(style.family.as_deref(), Some(DEFAULT_MONO_FAMILY));
+        assert_eq!(style.size, 14.5);
+        assert_eq!(style.line_height, 22.0);
+        assert!(!code_text.text_cut);
     }
 }

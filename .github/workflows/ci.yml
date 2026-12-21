@@ -499,6 +499,9 @@ jobs:
           if (@($wide.elements | Where-Object { $_.rect[0] -lt -0.05 -or ($_.rect[0] + $_.rect[2]) -gt 1280.05 }).Count -gt 0) { throw "ui_m1_wide has horizontal overflow" }
           $wprog = $wide.elements | Where-Object { $_.key -eq "reader:progress" } | Select-Object -First 1
           if ($wprog.label -notmatch '^0%$') { throw "ui_m1_wide progress must read 0%, got $($wprog.label)" }
+          if (Has-Key $wide "reader:header:title") { throw "ui_m1_wide must suppress the running header title over the opening H1" }
+          $wtopbar = Find-Rect $wide "reader:topbar"
+          if ([Math]::Abs($wtopbar[3] - 40.0) -gt 0.05) { throw "ui_m1_wide topbar height must remain 40px, got $($wtopbar[3])" }
 
           $scrolled = Read-Tree "verification/out/ui_m1_scrolled.tree.json"
           if (@($scrolled.warnings).Count -gt 0) { throw "ui_m1_scrolled must have zero warnings" }
@@ -514,6 +517,14 @@ jobs:
           if ($sthum[0] -lt ($sbar[0] - 0.01) -or ($sthum[0] + $sthum[2]) -gt ($sbar[0] + $sbar[2] + 0.01) -or $sthum[1] -lt ($sbar[1] - 0.01) -or ($sthum[1] + $sthum[3]) -gt ($sbar[1] + $sbar[3] + 0.01)) { throw "ui_m1_scrolled scroll thumb must remain inside the scrollbar rail" }
           $sprog = $scrolled.elements | Where-Object { $_.key -eq "reader:progress" } | Select-Object -First 1
           if ($sprog.label -notmatch '^(\d+)%$' -or [int]$Matches[1] -le 0) { throw "ui_m1_scrolled progress must increase above 0%, got $($sprog.label)" }
+          if (-not (Has-Key $scrolled "reader:header:title")) { throw "ui_m1_scrolled must show the running header title after scrolling past the opening H1" }
+          $sheader = $scrolled.elements | Where-Object { $_.key -eq "reader:header:title" } | Select-Object -First 1
+          if ($sheader.label -notmatch "Margin as a Medium") { throw "ui_m1_scrolled running header title label mismatch: $($sheader.label)" }
+          $stopbar = Find-Rect $scrolled "reader:topbar"
+          if ([Math]::Abs($stopbar[3] - 40.0) -gt 0.05) { throw "ui_m1_scrolled topbar height must remain 40px, got $($stopbar[3])" }
+          $scode = $scrolled.elements | Where-Object { $_.key -eq "reader:block:25" } | Select-Object -First 1
+          if ($null -eq $scode -or [Math]::Abs($scode.rect[3] - 94.0) -gt 0.05) { throw "ui_m1_scrolled fenced code block must render in 3 clean lines (94px), got $($scode.rect[3])" }
+          if ($scode.textCut -eq $true) { throw "ui_m1_scrolled fenced code block text was cut" }
 
           $narrow = Read-Tree "verification/out/ui_m1_narrow.tree.json"
           if (@($narrow.warnings).Count -gt 0) { throw "ui_m1_narrow must have zero warnings" }
@@ -526,10 +537,16 @@ jobs:
             if ($b.rect[0] -lt -0.05 -or ($b.rect[0] + $b.rect[2]) -gt 760.05) { throw "ui_m1_narrow block $($b.key) overflows 760px viewport: $($b.rect -join ',')" }
           }
           if (@($narrow.elements | Where-Object { $_.rect[0] -lt -0.05 -or ($_.rect[0] + $_.rect[2]) -gt 760.05 }).Count -gt 0) { throw "ui_m1_narrow has horizontal overflow" }
+          if (Has-Key $narrow "reader:header:title") { throw "ui_m1_narrow must suppress the running header title over the opening H1" }
+          $ntopbar = Find-Rect $narrow "reader:topbar"
+          if ([Math]::Abs($ntopbar[3] - 40.0) -gt 0.05) { throw "ui_m1_narrow topbar height must remain 40px, got $($ntopbar[3])" }
 
           $narrow520 = Read-Tree "verification/out/ui_m1_narrow_520.tree.json"
           if (@($narrow520.warnings).Count -gt 0) { throw "ui_m1_narrow_520 must have zero warnings" }
-          if (@($narrow520.elements | Where-Object { $_.textCut -eq $true -and $_.key -ne "reader:title" }).Count -gt 0) { throw "ui_m1_narrow_520 may only ellipsize the running header title" }
+          if (@($narrow520.elements | Where-Object { $_.textCut -eq $true }).Count -gt 0) { throw "ui_m1_narrow_520 must have zero textCut warnings while the running title is suppressed" }
+          if (Has-Key $narrow520 "reader:header:title") { throw "ui_m1_narrow_520 must suppress the running header title over the opening H1" }
+          $n520topbar = Find-Rect $narrow520 "reader:topbar"
+          if ([Math]::Abs($n520topbar[3] - 40.0) -gt 0.05) { throw "ui_m1_narrow_520 topbar height must remain 40px, got $($n520topbar[3])" }
           $n520col = Find-Rect $narrow520 "reader:column"
           $n520rail = Find-Rect $narrow520 "reader:scrollbar"
           if ($n520col[2] -gt 660.05) { throw "ui_m1_narrow_520 reading column exceeds 660px: $($n520col[2])" }
