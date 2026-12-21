@@ -114,6 +114,9 @@ jobs:
           run_one fluid-gloss kani_block_roundtrip_exact 60
           run_one fluid-gloss kani_margin_slots_non_overlapping 60
           run_one fluid-gloss kani_unravel_depth_and_prune_sound 60
+          run_one span-anchor kani_utf8_char_boundary_clamp_safe 60
+          run_one span-anchor kani_exact_fast_path_roundtrip_sound 60
+          run_one span-anchor kani_confidence_combiner_in_bounds 60
           run_one reader-pipeline kani_absorbed_spans_contiguous 60
           run_one reader-pipeline kani_composed_focus_body_roundtrip_exact 60
           run_one reader-pipeline kani_screen_margin_cards_non_overlapping 60
