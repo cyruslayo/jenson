@@ -47,3 +47,8 @@
 23 The greedy ScreenY stacker separates surviving margin cards by margin_gap or degrades an overflowing card strictly in place to a DimOverlay.
 
 24 Conclusion — Position-sensitive definitions keep α and θ coherent across sections; folds absorb trailing interline gloss while margin cards stay collapse-aware.
+
+<!--@sal 0=10000 1=4500 2=9000 3=0 4=8000 5=4000 6=2000 7=2500 8=3500 9=3000 10=2500 11=2000 12=3000 13=0 14=2000 15=2500 16=2000 17=1000 18=2500 19=3000 20=3500 21=9000 22=4500 23=4000 24=10000-->
+<!--@anchor id=0 block=2 quote=a sampling temperature in softmax logits-->
+<!--@anchor id=1 block=16 quote=ordinary multi-section prose-->
+<!--@anchor id=2 block=24 quote=Position-sensitive definitions keep α and θ coherent across sections-->

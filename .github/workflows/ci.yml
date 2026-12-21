@@ -120,6 +120,8 @@ jobs:
           run_one reader-pipeline kani_absorbed_spans_contiguous 60
           run_one reader-pipeline kani_composed_focus_body_roundtrip_exact 60
           run_one reader-pipeline kani_screen_margin_cards_non_overlapping 60
+          run_one reader-pipeline kani_anchor_partition_conservation 60
+          run_one reader-pipeline kani_stage2_wear_preserves_screen_projection 60
           run_one read-wear kani_opacity_legible_floor_always_holds 60
           run_one read-wear kani_wear_saturation_no_overflow 60
           run_one read-wear kani_scrollbar_marks_in_bounds 60
@@ -172,6 +174,9 @@ jobs:
           cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --scene pipeline --script verification/fixtures/pipeline_03_margin_fold.script.json --snap verification/out/pipe_03_margin_fold.png --tree verification/out/pipe_03_margin_fold.tree.json --at 0.6 --size 1280x800
           cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --scene pipeline --script verification/fixtures/pipeline_04_suppressed.script.json --snap verification/out/pipe_04_suppressed.png --tree verification/out/pipe_04_suppressed.tree.json --at 0.6 --size 1280x800
           cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --scene pipeline --script verification/fixtures/pipeline_05_anim.script.json --strip verification/out/pipe_05_anim.png --frames 6 --fps 30 --size 1280x800
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --scene pipeline --script verification/fixtures/pipeline_06_unified.script.json --snap verification/out/pipe_06_unified.png --tree verification/out/pipe_06_unified.tree.json --at 0.6 --size 1280x800
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --scene pipeline --script verification/fixtures/pipeline_07_wear_fold.script.json --snap verification/out/pipe_07_wear_fold.png --tree verification/out/pipe_07_wear_fold.tree.json --at 0.6 --size 1280x800
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --scene pipeline --script verification/fixtures/pipeline_08_anchor_drift.script.json --snap verification/out/pipe_08_anchor_drift.png --tree verification/out/pipe_08_anchor_drift.tree.json --at 0.6 --size 1280x800
           cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --scene saliency --snap verification/out/sal_01_quiet.png --tree verification/out/sal_01_quiet.tree.json --at 0.0 --size 1280x800
           cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --scene saliency --script verification/fixtures/saliency_02_gptsm.script.json --snap verification/out/sal_02_gptsm.png --tree verification/out/sal_02_gptsm.tree.json --at 0.6 --size 1280x800
           cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --scene saliency --script verification/fixtures/saliency_03_wear_track.script.json --snap verification/out/sal_03_wear_track.png --tree verification/out/sal_03_wear_track.tree.json --at 0.6 --size 1280x800
@@ -190,6 +195,9 @@ jobs:
             "pipe_03_margin_fold.png", "pipe_03_margin_fold.tree.json",
             "pipe_04_suppressed.png", "pipe_04_suppressed.tree.json",
             "pipe_05_anim.png",
+            "pipe_06_unified.png", "pipe_06_unified.tree.json",
+            "pipe_07_wear_fold.png", "pipe_07_wear_fold.tree.json",
+            "pipe_08_anchor_drift.png", "pipe_08_anchor_drift.tree.json",
             "sal_01_quiet.png", "sal_01_quiet.tree.json",
             "sal_02_gptsm.png", "sal_02_gptsm.tree.json",
             "sal_03_wear_track.png", "sal_03_wear_track.tree.json",
@@ -219,6 +227,18 @@ jobs:
           }
           function Has-Key-Prefix($Tree, [string]$Prefix) {
             return (@($Tree.elements | Where-Object { $_.key -and $_.key.StartsWith($Prefix) }).Count -gt 0)
+          }
+          function Assert-Mark-Bounds($Tree, [string]$TrackKey, [string[]]$Keys) {
+            $track = Find-Rect $Tree $TrackKey
+            foreach ($k in $Keys) {
+              $r = Find-Rect $Tree $k
+              if ($r[0] -lt ($track[0] - 0.01) -or ($r[0] + $r[2]) -gt ($track[0] + $track[2] + 0.01)) {
+                throw "scrollbar mark $k exceeds track width"
+              }
+              if ($r[1] -lt ($track[1] - 0.01) -or ($r[1] + $r[3]) -gt ($track[1] + $track[3] + 0.01)) {
+                throw "scrollbar mark $k exceeds track height"
+              }
+            }
           }
 
           $quiet = Read-Tree "verification/out/gloss_01_quiet.tree.json"
@@ -306,6 +326,85 @@ jobs:
           if ($p4hidden.label -notmatch "1 gloss hidden") { throw "pipe fold spine badge must report 1 gloss hidden" }
           $p4spine = $p4.elements | Where-Object { $_.key -eq "pipe:spine:0" } | Select-Object -First 1
           if ($null -eq $p4spine -or $p4spine.label -notmatch "1 gloss hidden") { throw "pipe fold spine label must include folded_gloss_count" }
+
+          $p6 = Read-Tree "verification/out/pipe_06_unified.tree.json"
+          if (@($p6.warnings).Count -gt 0) { throw "pipe unified capture must have zero warnings" }
+          $p6b2 = Find-Rect $p6 "pipe:block:2"
+          $p6h0 = Find-Rect $p6 "pipe:highlight:0"
+          $p6inter = Find-Rect $p6 "pipe:interline:100"
+          if ([Math]::Abs($p6h0[1] - $p6b2[1]) -gt 0.05 -or [Math]::Abs($p6h0[3] - $p6b2[3]) -gt 0.05) { throw "pipe unified highlight band must project to block 2 ScreenY" }
+          if ([Math]::Abs($p6inter[1] - ($p6b2[1] + $p6b2[3])) -gt 0.05) { throw "pipe unified interline gloss must seat immediately after block 2" }
+          $p6h0el = $p6.elements | Where-Object { $_.key -eq "pipe:highlight:0" } | Select-Object -First 1
+          if ($null -eq $p6h0el -or $p6h0el.label -notmatch "ExactFastPath" -or $p6h0el.label -notmatch "100%") { throw "pipe unified highlight must carry tier and confidence badge" }
+          if (-not (Has-Key $p6 "pipe:highlight:0:badge") -or -not (Has-Key $p6 "pipe:highlight:2")) { throw "pipe unified active highlight set incomplete" }
+          $p6spine = $p6.elements | Where-Object { $_.key -eq "pipe:spine:0" } | Select-Object -First 1
+          if ($null -eq $p6spine -or $p6spine.label -notmatch "1 anchor hidden") { throw "pipe unified fold spine must report folded anchor count" }
+          if (-not (Has-Key $p6 "pipe:spine:0:anchors")) { throw "pipe unified fold spine anchor badge missing" }
+          $p6pat0 = $p6.elements | Where-Object { $_.key -eq "pipe:patina:0" } | Select-Object -First 1
+          if ($null -eq $p6pat0 -or $p6pat0.opacity -le 0.05) { throw "pipe unified worn block 0 must show patina" }
+          $p6dimmed = $false
+          foreach ($b in @($p6.elements | Where-Object { $_.key -match '^pipe:block:\d+$' })) {
+            if ($b.opacity -lt 0.3499 -or $b.opacity -gt 1.0001) { throw "pipe unified block $($b.key) opacity outside legible floor" }
+            if ($b.opacity -lt 0.99) { $p6dimmed = $true }
+          }
+          if (-not $p6dimmed) { throw "pipe unified GP-TSM modulation must dim at least one block" }
+          $null = Find-Rect $p6 "pipe:track"
+          foreach ($k in @("pipe:mark:0", "pipe:mark:2", "pipe:mark:5", "pipe:mark:10", "pipe:mark:22", "pipe:mark:24")) { $null = Find-Rect $p6 $k }
+          if (Has-Key $p6 "pipe:mark:1") { throw "pipe unified unworn block must not emit a wear mark" }
+          Assert-Mark-Bounds $p6 "pipe:track" @("pipe:mark:0", "pipe:mark:2", "pipe:mark:5", "pipe:mark:10", "pipe:mark:22", "pipe:mark:24")
+          $p6m5 = Find-Rect $p6 "pipe:mark:5"
+          $p6m10 = Find-Rect $p6 "pipe:mark:10"
+          $p6m22 = Find-Rect $p6 "pipe:mark:22"
+          if (-not ($p6m5[1] -lt $p6m10[1] -and $p6m10[1] -lt $p6m22[1])) { throw "pipe unified scrollbar marks must follow folded ScreenY order" }
+
+          $p7 = Read-Tree "verification/out/pipe_07_wear_fold.tree.json"
+          if (@($p7.warnings).Count -gt 0) { throw "pipe wear-fold capture must have zero warnings" }
+          foreach ($k in @(0, 2, 4, 5, 19, 21, 24)) { $null = Find-Rect $p7 "pipe:block:$k" }
+          foreach ($k in @(1, 6, 10, 13, 16, 20, 22, 23)) { if (Has-Key $p7 "pipe:block:$k") { throw "pipe wear-fold must fold low-interest block $k" } }
+          if (@($p7.elements | Where-Object { $_.key -match '^pipe:spine:\d+$' }).Count -lt 2) { throw "pipe wear-fold must collapse low-interest blocks into spines" }
+          $p7spine = $p7.elements | Where-Object { $_.key -eq "pipe:spine:2" } | Select-Object -First 1
+          if ($null -eq $p7spine -or $p7spine.label -notmatch "1 gloss hidden" -or $p7spine.label -notmatch "1 anchor hidden") { throw "pipe wear-fold spine must report gloss and anchor counts" }
+          $p7h = $p7.elements | Where-Object { $_.key -eq "pipe:spine:2:hidden" } | Select-Object -First 1
+          $p7a = $p7.elements | Where-Object { $_.key -eq "pipe:spine:2:anchors" } | Select-Object -First 1
+          if ($null -eq $p7h -or $p7h.label -notmatch "1 gloss hidden") { throw "pipe wear-fold gloss badge missing" }
+          if ($null -eq $p7a -or $p7a.label -notmatch "1 anchor hidden") { throw "pipe wear-fold anchor badge missing" }
+          foreach ($k in @("pipe:interline:110", "pipe:margin:110", "pipe:overlay:110", "pipe:highlight:1")) { if (Has-Key $p7 $k) { throw "pipe wear-fold folded item $k must be suppressed" } }
+          if (-not (Has-Key $p7 "pipe:highlight:0") -or -not (Has-Key $p7 "pipe:highlight:2")) { throw "pipe wear-fold focus highlights missing" }
+          $p7pat5 = $p7.elements | Where-Object { $_.key -eq "pipe:patina:5" } | Select-Object -First 1
+          $p7pat19 = $p7.elements | Where-Object { $_.key -eq "pipe:patina:19" } | Select-Object -First 1
+          if ($null -eq $p7pat5 -or $p7pat5.opacity -le 0.05 -or $null -eq $p7pat19 -or $p7pat19.opacity -le 0.05) { throw "pipe wear-fold worn targets must show patina" }
+          foreach ($b in @($p7.elements | Where-Object { $_.key -match '^pipe:block:\d+$' })) {
+            if ($b.opacity -lt 0.3499 -or $b.opacity -gt 1.0001) { throw "pipe wear-fold block $($b.key) opacity outside legible floor" }
+          }
+          $null = Find-Rect $p7 "pipe:track"
+          Assert-Mark-Bounds $p7 "pipe:track" @("pipe:mark:5", "pipe:mark:19")
+
+          $p8 = Read-Tree "verification/out/pipe_08_anchor_drift.tree.json"
+          if (@($p8.warnings).Count -gt 0) { throw "pipe anchor-drift capture must have zero warnings" }
+          if (-not (Has-Key $p8 "pipe:orphans") -or -not (Has-Key $p8 "pipe:orphans:title")) { throw "pipe anchor-drift orphaned excerpts panel missing" }
+          $p8orph = $p8.elements | Where-Object { $_.key -eq "pipe:orphan:2" } | Select-Object -First 1
+          if ($null -eq $p8orph -or $p8orph.label -notmatch "Position-sensitive definitions keep") { throw "pipe anchor-drift orphan must preserve original quote" }
+          $p8h0 = $p8.elements | Where-Object { $_.key -eq "pipe:highlight:0" } | Select-Object -First 1
+          if ($null -eq $p8h0 -or $p8h0.label -notmatch "FuzzyContextMatch" -or $p8h0.label -notmatch '\d+%') { throw "pipe anchor-drift highlight must carry fuzzy tier and confidence" }
+          if (-not (Has-Key $p8 "pipe:highlight:0:badge")) { throw "pipe anchor-drift confidence badge missing" }
+          if ((Has-Key $p8 "pipe:highlight:1") -or (Has-Key $p8 "pipe:highlight:2")) { throw "pipe anchor-drift folded/orphaned anchors must not render active highlights" }
+          $p8b2 = Find-Rect $p8 "pipe:block:2"
+          $p8band = Find-Rect $p8 "pipe:highlight:0"
+          $p8inter = Find-Rect $p8 "pipe:interline:130"
+          if ([Math]::Abs($p8band[1] - $p8b2[1]) -gt 0.05) { throw "pipe anchor-drift highlight must relocate with block 2 ScreenY" }
+          if ([Math]::Abs($p8b2[1] - ($p8inter[1] + $p8inter[3])) -gt 0.05) { throw "pipe anchor-drift block 2 must follow interline reflow note" }
+          $p8b2el = $p8.elements | Where-Object { $_.key -eq "pipe:block:2" } | Select-Object -First 1
+          if ($null -eq $p8b2el -or $p8b2el.label -notmatch "temperatuer") { throw "pipe anchor-drift capture must render edited block 2 text" }
+          $p8b24 = $p8.elements | Where-Object { $_.key -eq "pipe:block:24" } | Select-Object -First 1
+          if ($null -eq $p8b24 -or $p8b24.label -match "Position-sensitive definitions") { throw "pipe anchor-drift deleted sentence must leave block 24" }
+          $p8spine = $p8.elements | Where-Object { $_.key -eq "pipe:spine:0" } | Select-Object -First 1
+          if ($null -eq $p8spine -or $p8spine.label -notmatch "1 gloss hidden" -or $p8spine.label -notmatch "1 anchor hidden") { throw "pipe anchor-drift spine must report gloss and anchor counts" }
+          if (-not (Has-Key $p8 "pipe:spine:0:hidden") -or -not (Has-Key $p8 "pipe:spine:0:anchors")) { throw "pipe anchor-drift spine badges missing" }
+          foreach ($b in @($p8.elements | Where-Object { $_.key -match '^pipe:block:\d+$' })) {
+            if ($b.opacity -lt 0.3499 -or $b.opacity -gt 1.0001) { throw "pipe anchor-drift block $($b.key) opacity outside legible floor" }
+          }
+          $null = Find-Rect $p8 "pipe:track"
+          Assert-Mark-Bounds $p8 "pipe:track" @("pipe:mark:2", "pipe:mark:21")
 
           $sal1 = Read-Tree "verification/out/sal_01_quiet.tree.json"
           if (@($sal1.warnings).Count -gt 0) { throw "saliency quiet baseline must have zero warnings" }

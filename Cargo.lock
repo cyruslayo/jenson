@@ -387,6 +387,7 @@ dependencies = [
  "read-wear",
  "reader-pipeline",
  "rune",
+ "span-anchor",
  "vault-store",
 ]
 

@@ -1,11 +1,13 @@
 use doc_fold::{FoldSegment, SegmentKind};
 use fluid_gloss::{GradientStage, PlacementPreference, ScopedDef, resolve_scoped_def};
 use reader_pipeline::{
-    BaseBlockSpan, BaseY, BlockId, Bps, FoldOp, GlossId, GlossOp, Millis, PipelineConfig,
-    PipelineLayout, PipelineOp, PipelineState, ScreenGlossPlacement, ScreenY, SubPx,
+    AnchorConfig, AnchorEntry, AnchorId, BaseBlockSpan, BaseY, BlockId, Bps, FoldOp, GlossId,
+    GlossOp, Millis, PipelineConfig, PipelineLayout, PipelineOp, PipelineState, ResolutionTier,
+    ScreenGlossPlacement, ScreenY, SubPx, WearConfig, WearOp,
 };
 use rune::tok::{self, type_};
 use rune::{Color, Cx, El, Key, KeyEvent, ScrollSpec, Spring, Tx, col, el, oklch, row, text};
+use span_anchor::create_anchor;
 
 use super::{ReaderState, SceneId};
 
@@ -20,6 +22,10 @@ const GUTTER_GAP: f32 = 24.0;
 const WIDE_MIN_WIDTH: f32 = 1040.0;
 const ANIM_MS: u64 = 150;
 const CUE_GLOSS_HEIGHT_PX: i32 = 100;
+const RAIL_W: f32 = 6.0;
+const RAIL_GAP: f32 = 8.0;
+const TRACK_W: f32 = 34.0;
+const TRACK_H_MARGIN: f32 = 40.0;
 
 const SYMBOL_THETA: u32 = 1;
 const SYMBOL_ALPHA: u32 = 2;
@@ -73,6 +79,11 @@ fn gloss_copy(id: u32) -> GlossCopy {
             title: "α · Margin card below fold",
             body: "Anchored on block 21; projects past the fold spine and stacks after block 2 or degrades to DimOverlay.",
             badge: "margin · ScreenY stacked",
+        },
+        130 => GlossCopy {
+            title: "Edit note · live reflow",
+            body: "Anchored on block 1; shifts block 2 down in ScreenY so its provenance highlight relocates live.",
+            badge: "edit-resilient · ScreenY projected",
         },
         _ => GlossCopy {
             title: "Pipeline gloss",
@@ -185,6 +196,85 @@ fn build_scoped_defs(texts: &[BlockText]) -> Vec<ScopedDef> {
     defs
 }
 
+type AnchorSpec = (u32, usize, &'static str);
+
+fn parse_pipeline_fixture() -> (Vec<BlockText>, Vec<(usize, Bps)>, Vec<AnchorSpec>) {
+    let mut texts = Vec::new();
+    let mut saliency = Vec::new();
+    let mut anchor_specs = Vec::new();
+    for raw in PIPELINE_FIXTURE_MD.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("<!--@sal ") {
+            let rest = rest.strip_suffix("-->").unwrap_or(rest).trim();
+            for tok in rest.split_whitespace() {
+                if let Some((idx_raw, val_raw)) = tok.split_once('=')
+                    && let (Ok(idx), Ok(val)) = (idx_raw.parse::<usize>(), val_raw.parse::<u16>())
+                {
+                    saliency.push((idx, Bps(val.min(10_000))));
+                }
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("<!--@anchor ") {
+            let rest = rest.strip_suffix("-->").unwrap_or(rest).trim();
+            let mut parts = rest.splitn(3, ' ');
+            let id_part = parts.next().unwrap_or("");
+            let block_part = parts.next().unwrap_or("");
+            let quote_part = parts.next().unwrap_or("");
+            let id = id_part.strip_prefix("id=").and_then(|s| s.parse::<u32>().ok());
+            let block = block_part
+                .strip_prefix("block=")
+                .and_then(|s| s.parse::<usize>().ok());
+            let quote = quote_part.strip_prefix("quote=");
+            if let (Some(id), Some(block), Some(quote)) = (id, block, quote) {
+                anchor_specs.push((id, block, quote));
+            }
+            continue;
+        }
+        if trimmed.starts_with("<!--") {
+            continue;
+        }
+        let is_heading = trimmed.starts_with('#');
+        let content = trimmed.trim_start_matches('#').trim();
+        texts.push(BlockText {
+            text: content,
+            is_heading,
+        });
+    }
+    (texts, saliency, anchor_specs)
+}
+
+fn build_anchor_entries(texts: &[BlockText], specs: &[AnchorSpec]) -> Vec<AnchorEntry> {
+    let doc_refs: Vec<&str> = texts.iter().map(|b| b.text).collect();
+    let anchor_cfg = AnchorConfig::default();
+    let mut anchors = Vec::with_capacity(specs.len());
+    for &(id, block, quote) in specs {
+        let Some(text) = doc_refs.get(block) else {
+            continue;
+        };
+        let Some(start) = text.find(quote) else {
+            continue;
+        };
+        let Some(anchor) = create_anchor(
+            &doc_refs,
+            BlockId(block as u32),
+            start,
+            start + quote.len(),
+            &anchor_cfg,
+        ) else {
+            continue;
+        };
+        anchors.push(AnchorEntry {
+            id: AnchorId(id),
+            anchor,
+        });
+    }
+    anchors
+}
+
 fn default_pipeline_cfg() -> PipelineConfig {
     PipelineConfig {
         gloss: fluid_gloss::GlossConfig {
@@ -195,7 +285,48 @@ fn default_pipeline_cfg() -> PipelineConfig {
             anim_duration: Millis(ANIM_MS),
             ..doc_fold::FoldConfig::default()
         },
+        wear: WearConfig::default(),
+        anchor: AnchorConfig::default(),
+        scrollbar_track_height: SubPx(0),
+        scrollbar_min_mark_height: SubPx::from_px(4),
     }
+}
+
+fn stage2_pipeline_cfg() -> PipelineConfig {
+    let mut cfg = default_pipeline_cfg();
+    cfg.wear.modulation_strength_bps = Bps(10_000);
+    cfg
+}
+
+fn build_lab_state(
+    blocks: &[BaseBlockSpan],
+    saliency: &[(usize, Bps)],
+    cfg: &PipelineConfig,
+) -> PipelineState {
+    let mut quiet_wear = cfg.wear;
+    let target_modulation = cfg.wear.modulation_strength_bps;
+    quiet_wear.modulation_strength_bps = Bps(0);
+    let mut state = PipelineState::new(blocks.len(), quiet_wear);
+    for &(idx, bps) in saliency {
+        let _ = state.commit(
+            blocks,
+            cfg,
+            PipelineOp::Wear(WearOp::SetSaliency {
+                block_index: idx,
+                saliency_bps: bps,
+            }),
+            None,
+        );
+    }
+    if target_modulation.0 != 0 {
+        let _ = state.commit(
+            blocks,
+            cfg,
+            PipelineOp::Wear(WearOp::SetModulationStrength(target_modulation)),
+            None,
+        );
+    }
+    state
 }
 
 #[derive(Clone, Debug)]
@@ -204,6 +335,10 @@ pub struct PipelineLabState {
     cfg: PipelineConfig,
     blocks: Vec<BaseBlockSpan>,
     texts: Vec<BlockText>,
+    render_texts: Vec<String>,
+    saliency: Vec<(usize, Bps)>,
+    anchors: Vec<AnchorEntry>,
+    stage2_mode: bool,
     cues: Vec<CueSpec>,
     scoped_defs: Vec<ScopedDef>,
     mode_label: &'static str,
@@ -214,19 +349,9 @@ pub struct PipelineLabState {
 
 impl Default for PipelineLabState {
     fn default() -> Self {
-        let mut texts = Vec::new();
-        for raw in PIPELINE_FIXTURE_MD.lines() {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let is_heading = trimmed.starts_with('#');
-            let content = trimmed.trim_start_matches('#').trim();
-            texts.push(BlockText {
-                text: content,
-                is_heading,
-            });
-        }
+        let (texts, saliency, anchor_specs) = parse_pipeline_fixture();
+        let anchors = build_anchor_entries(&texts, &anchor_specs);
+        let render_texts: Vec<String> = texts.iter().map(|b| String::from(b.text)).collect();
         let cues = default_cues();
         let mut blocks = Vec::with_capacity(texts.len());
         let mut cursor_y = SubPx(0);
@@ -242,11 +367,17 @@ impl Default for PipelineLabState {
             cursor_y = cursor_y.saturating_add(height);
         }
         let scoped_defs = build_scoped_defs(&texts);
+        let cfg = default_pipeline_cfg();
+        let state = build_lab_state(&blocks, &saliency, &cfg);
         Self {
-            state: PipelineState::new(),
-            cfg: default_pipeline_cfg(),
+            state,
+            cfg,
             blocks,
             texts,
+            render_texts,
+            saliency,
+            anchors,
+            stage2_mode: false,
             cues,
             scoped_defs,
             mode_label: "1 Quiet",
@@ -265,13 +396,34 @@ impl PipelineLabState {
         cfg
     }
 
-    fn reset_quiet(&mut self, mode_label: &'static str) {
-        self.state = PipelineState::new();
-        self.cfg = default_pipeline_cfg();
+    fn reset_with_cfg(
+        &mut self,
+        mode_label: &'static str,
+        cfg: PipelineConfig,
+        stage2_mode: bool,
+    ) {
+        self.state = build_lab_state(&self.blocks, &self.saliency, &cfg);
+        self.cfg = cfg;
+        self.render_texts = self.texts.iter().map(|b| String::from(b.text)).collect();
+        self.stage2_mode = stage2_mode;
         self.mode_label = mode_label;
         self.last_t_sec = None;
         self.scroll_offset_y = SubPx(0);
         self.anchor_block = None;
+    }
+
+    fn reset_quiet(&mut self, mode_label: &'static str) {
+        self.reset_with_cfg(mode_label, default_pipeline_cfg(), false);
+    }
+
+    fn current_text(&self, block_index: usize) -> &str {
+        if let Some(text) = self.render_texts.get(block_index) {
+            return text.as_str();
+        }
+        self.texts
+            .get(block_index)
+            .map(|b| b.text)
+            .unwrap_or("")
     }
 
     fn track_anchor_delta(&mut self, delta: SubPx) {
@@ -303,6 +455,7 @@ impl PipelineLabState {
                     end: 20,
                     target_bps: Bps(10_000),
                 }),
+                wear: None,
             },
             anchor,
         );
@@ -407,12 +560,182 @@ impl PipelineLabState {
                     end: 20,
                     target_bps: Bps(10_000),
                 }),
+                wear: None,
             },
             anchor,
         );
         self.track_anchor_delta(res.scroll_delta);
         self.anchor_block = anchor;
         self.last_t_sec = None;
+    }
+
+    pub fn apply_unified(&mut self) {
+        self.reset_with_cfg("6 Unified", stage2_pipeline_cfg(), true);
+        let cfg = self.cfg;
+        for (block_index, dt) in [
+            (0usize, 30_000u64),
+            (2, 16_000),
+            (5, 8_000),
+            (22, 22_000),
+        ] {
+            let _ = self.state.commit(
+                &self.blocks,
+                &cfg,
+                PipelineOp::Wear(WearOp::RecordDwell {
+                    block_index,
+                    dt: Millis(dt),
+                }),
+                None,
+            );
+        }
+        for (block_index, count) in [(10usize, 2u32), (24, 1)] {
+            let _ = self.state.commit(
+                &self.blocks,
+                &cfg,
+                PipelineOp::Wear(WearOp::RecordEdit { block_index, count }),
+                None,
+            );
+        }
+        let anchor = self.blocks.get(2).map(|b| b.id);
+        let res = self.state.commit(
+            &self.blocks,
+            &cfg,
+            PipelineOp::Batch {
+                gloss: Some(GlossOp::Open {
+                    id: GlossId(100),
+                    anchor_block: 2,
+                    parent: None,
+                    stage: GradientStage::Excerpt,
+                    content_height: SubPx::from_px(100),
+                    preference: PlacementPreference::ForceInterline,
+                }),
+                fold: Some(FoldOp::CollapseRange {
+                    start: 10,
+                    end: 20,
+                    target_bps: Bps(10_000),
+                }),
+                wear: None,
+            },
+            anchor,
+        );
+        self.track_anchor_delta(res.scroll_delta);
+        self.anchor_block = anchor;
+    }
+
+    pub fn apply_wear_fold(&mut self) {
+        self.reset_with_cfg("7 Wear Fold", stage2_pipeline_cfg(), true);
+        let cfg = self.cfg;
+        let _ = self.state.commit(
+            &self.blocks,
+            &cfg,
+            PipelineOp::Wear(WearOp::RecordDwell {
+                block_index: 5,
+                dt: Millis(30_000),
+            }),
+            None,
+        );
+        let _ = self.state.commit(
+            &self.blocks,
+            &cfg,
+            PipelineOp::Wear(WearOp::RecordEdit {
+                block_index: 19,
+                count: 2,
+            }),
+            None,
+        );
+        let anchor = self.blocks.get(2).map(|b| b.id);
+        let _ = self.state.commit(
+            &self.blocks,
+            &cfg,
+            PipelineOp::Gloss(GlossOp::Open {
+                id: GlossId(110),
+                anchor_block: 10,
+                parent: None,
+                stage: GradientStage::Excerpt,
+                content_height: SubPx::from_px(100),
+                preference: PlacementPreference::ForceInterline,
+            }),
+            anchor,
+        );
+        let res = self.state.commit(
+            &self.blocks,
+            &cfg,
+            PipelineOp::FoldToHighInterest {
+                threshold_bps: Bps(5_000),
+                margin_blocks: 0,
+            },
+            anchor,
+        );
+        self.track_anchor_delta(res.scroll_delta);
+        self.anchor_block = anchor;
+    }
+
+    pub fn apply_anchor_drift(&mut self) {
+        self.reset_with_cfg("8 Anchor Drift", stage2_pipeline_cfg(), true);
+        let cfg = self.cfg;
+        let edited_anchor_block = self.texts[2].text.replace(
+            "a sampling temperature",
+            "a  sampling temperatuer",
+        );
+        self.render_texts[2] = edited_anchor_block;
+        self.render_texts[24] = String::from(
+            "24 Conclusion — This concluding paragraph was rewritten during a live edit session and no longer carries the anchored excerpt.",
+        );
+        let _ = self.state.commit(
+            &self.blocks,
+            &cfg,
+            PipelineOp::Wear(WearOp::RecordDwell {
+                block_index: 2,
+                dt: Millis(20_000),
+            }),
+            None,
+        );
+        let _ = self.state.commit(
+            &self.blocks,
+            &cfg,
+            PipelineOp::Wear(WearOp::RecordEdit {
+                block_index: 21,
+                count: 1,
+            }),
+            None,
+        );
+        let anchor = self.blocks.get(2).map(|b| b.id);
+        let res = self.state.commit(
+            &self.blocks,
+            &cfg,
+            PipelineOp::Batch {
+                gloss: Some(GlossOp::Open {
+                    id: GlossId(130),
+                    anchor_block: 1,
+                    parent: None,
+                    stage: GradientStage::Excerpt,
+                    content_height: SubPx::from_px(100),
+                    preference: PlacementPreference::ForceInterline,
+                }),
+                fold: Some(FoldOp::CollapseRange {
+                    start: 10,
+                    end: 20,
+                    target_bps: Bps(10_000),
+                }),
+                wear: None,
+            },
+            anchor,
+        );
+        self.track_anchor_delta(res.scroll_delta);
+        self.anchor_block = anchor;
+        let _ = self.state.commit(
+            &self.blocks,
+            &cfg,
+            PipelineOp::Gloss(GlossOp::Open {
+                id: GlossId(110),
+                anchor_block: 10,
+                parent: None,
+                stage: GradientStage::Excerpt,
+                content_height: SubPx::from_px(100),
+                preference: PlacementPreference::ForceInterline,
+            }),
+            anchor,
+        );
     }
 
     fn on_cue_press(&mut self, cue_index: usize) {
@@ -477,7 +800,8 @@ pub fn poll(s: &mut ReaderState, t_sec: f64, _tx: &mut Tx) -> bool {
             .fold_state()
             .folds()
             .iter()
-            .any(|fold| fold.is_animating());
+            .any(|fold| fold.is_animating())
+        || lab.state.wear_is_animating();
     let animating = lab.state.step(Millis(dt_ms));
     was_animating || animating
 }
@@ -504,6 +828,18 @@ pub fn on_key(s: &mut ReaderState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.pipeline_lab.apply_anim();
             true
         }
+        Key::Text(k) if k == "6" => {
+            s.pipeline_lab.apply_unified();
+            true
+        }
+        Key::Text(k) if k == "7" => {
+            s.pipeline_lab.apply_wear_fold();
+            true
+        }
+        Key::Text(k) if k == "8" => {
+            s.pipeline_lab.apply_anchor_drift();
+            true
+        }
         _ => false,
     };
     if handled {
@@ -512,10 +848,16 @@ pub fn on_key(s: &mut ReaderState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     handled
 }
 
-fn render_block(lab: &PipelineLabState, block_index: usize, text_color: Color) -> El {
+fn render_block(
+    lab: &PipelineLabState,
+    layout: &PipelineLayout,
+    block_index: usize,
+    text_color: Color,
+) -> El {
     let Some(block) = lab.texts.get(block_index) else {
         return el();
     };
+    let block_text = lab.current_text(block_index);
     let h_px = lab
         .blocks
         .get(block_index)
@@ -532,10 +874,10 @@ fn render_block(lab: &PipelineLabState, block_index: usize, text_color: Color) -
         "paragraph"
     };
 
-    let mut inner = col()
+    let mut content = col()
         .w_full()
         .gap(4.0)
-        .child(text(block.text).font(style).color(text_color).wrap().w_full());
+        .child(text(block_text).font(style).color(text_color).wrap().w_full());
 
     let mut cue_row = row()
         .key(format!("pipe:cues:{block_index}"))
@@ -562,17 +904,53 @@ fn render_block(lab: &PipelineLabState, block_index: usize, text_color: Color) -
         cue_row = cue_row.child(chip);
     }
     if has_cues {
-        inner = inner.child(cue_row);
+        content = content.child(cue_row);
     }
 
-    el()
+    let inner = if lab.stage2_mode {
+        let (read_wear, edit_wear) = layout
+            .block_style(block_index)
+            .map(|st| (st.read_wear_bps.0, st.edit_wear_bps.0))
+            .unwrap_or((0, 0));
+        let peak = read_wear.max(edit_wear) as f32 / 10_000.0;
+        let patina_opacity = if peak > 0.0 { 0.10 + 0.35 * peak } else { 0.0 };
+        let patina_fill = if read_wear > 0 {
+            oklch(0.72, 0.09, 65.0)
+        } else {
+            oklch(0.52, 0.16, 252.0)
+        };
+        let rail_h = (h_px - 8.0).max(4.0);
+        let prose_w = DOC_WIDTH - 2.0 * DOC_PAD_X - RAIL_W - RAIL_GAP;
+        let rail = el()
+            .key(format!("pipe:patina:{block_index}"))
+            .w(RAIL_W)
+            .h(rail_h)
+            .radius(3.0)
+            .fill(patina_fill)
+            .opacity(patina_opacity);
+        row()
+            .w_full()
+            .gap(RAIL_GAP)
+            .child(rail)
+            .child(content.w(prose_w))
+    } else {
+        content
+    };
+
+    let mut node = el()
         .key(format!("pipe:block:{block_index}"))
         .w_full()
         .h(h_px)
         .py(4.0)
         .role(role)
-        .label(block.text)
-        .child(inner)
+        .label(block_text)
+        .child(inner);
+    if lab.stage2_mode
+        && let Some(style) = layout.block_style(block_index)
+    {
+        node = node.opacity(style.opacity_bps.0 as f32 / 10_000.0);
+    }
+    node
 }
 
 fn render_interline_card(
@@ -738,11 +1116,23 @@ fn render_fold_spine(seg: &FoldSegment, layout: &PipelineLayout, text_color: Col
     } else {
         String::new()
     };
-    let spine_label = if hidden_label.is_empty() {
-        page_label.clone()
+    let folded_anchors = layout.folded_anchor_count(id);
+    let anchor_hidden_label = if folded_anchors > 0 {
+        if folded_anchors == 1 {
+            "1 anchor hidden".to_string()
+        } else {
+            format!("{folded_anchors} anchors hidden")
+        }
     } else {
-        format!("{page_label} · {hidden_label}")
+        String::new()
     };
+    let mut spine_label = page_label.clone();
+    if !hidden_label.is_empty() {
+        spine_label = format!("{spine_label} · {hidden_label}");
+    }
+    if !anchor_hidden_label.is_empty() {
+        spine_label = format!("{spine_label} · {anchor_hidden_label}");
+    }
 
     let mut spine_row = row()
         .key(format!("pipe:spine:{}", id.0))
@@ -771,6 +1161,19 @@ fn render_fold_spine(seg: &FoldSegment, layout: &PipelineLayout, text_color: Col
                 .child(text(hidden_label).font(type_::LABEL).color(Color::WHITE)),
         );
     }
+    if folded_anchors > 0 {
+        spine_row = spine_row.child(
+            el()
+                .key(format!("pipe:spine:{}:anchors", id.0))
+                .px(6.0)
+                .py(2.0)
+                .radius(4.0)
+                .fill(oklch(0.30, 0.12, 250.0))
+                .role("status")
+                .label(&anchor_hidden_label)
+                .child(text(anchor_hidden_label).font(type_::LABEL).color(Color::WHITE)),
+        );
+    }
     if overflow_pages > 0 {
         let cap_label = format!("+{overflow_pages} overflow");
         spine_row = spine_row.child(
@@ -786,18 +1189,95 @@ fn render_fold_spine(seg: &FoldSegment, layout: &PipelineLayout, text_color: Col
     spine_row
 }
 
+fn tier_label(tier: ResolutionTier) -> &'static str {
+    match tier {
+        ResolutionTier::ExactFastPath => "ExactFastPath",
+        ResolutionTier::ExactRelocated => "ExactRelocated",
+        ResolutionTier::NormalizedMatch => "NormalizedMatch",
+        ResolutionTier::FuzzyContextMatch => "FuzzyContextMatch",
+    }
+}
+
+fn render_scrollbar(layout: &PipelineLayout, track_h_px: f32) -> El {
+    let mut track = col()
+        .key("pipe:track")
+        .w(TRACK_W)
+        .h(track_h_px)
+        .radius(4.0)
+        .fill(oklch(0.93, 0.005, 255.0))
+        .border(1.0, oklch(0.82, 0.01, 255.0));
+    let mut cursor_px = 0.0_f32;
+    for mark in layout.scrollbar_marks() {
+        let y0_px = mark.y0.to_f32_px();
+        let spacer = (y0_px - cursor_px).max(0.0);
+        if spacer > 0.01 {
+            track = track.child(el().w(TRACK_W).h(spacer));
+        }
+        let fit_px = (track_h_px - cursor_px).max(2.0);
+        let h_px = mark.height.to_f32_px().min(fit_px);
+        let read_ratio = mark.read_wear_bps.0 as f32 / 10_000.0;
+        let edit_ratio = mark.edit_wear_bps.0 as f32 / 10_000.0;
+        let mut mark_row = row()
+            .key(format!("pipe:mark:{}", mark.block_index))
+            .w(TRACK_W)
+            .h(h_px);
+        if mark.read_wear_bps.0 > 0 {
+            let read_w = (5.0 + 21.0 * read_ratio).min(TRACK_W - 7.0);
+            mark_row = mark_row.child(
+                el()
+                    .key(format!("pipe:mark:{}:read", mark.block_index))
+                    .w(read_w)
+                    .h(h_px)
+                    .fill(oklch(0.68, 0.10, 62.0))
+                    .opacity(0.35 + 0.5 * read_ratio),
+            );
+        }
+        if mark.edit_wear_bps.0 > 0 {
+            let edit_w = 7.0;
+            mark_row = mark_row.child(
+                el()
+                    .key(format!("pipe:mark:{}:edit", mark.block_index))
+                    .w(edit_w)
+                    .h(h_px)
+                    .fill(oklch(0.52, 0.16, 252.0))
+                    .opacity(0.45 + 0.5 * edit_ratio),
+            );
+        }
+        track = track.child(mark_row);
+        cursor_px = y0_px + h_px;
+    }
+    col()
+        .key("pipe:scrollbar")
+        .w(TRACK_W)
+        .gap(0.0)
+        .child(track)
+}
+
 pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
     let t = tok::theme(false);
     let lab = &s.pipeline_lab;
     let (win_w, win_h) = cx.window_size();
     let wide = win_w >= WIDE_MIN_WIDTH;
+    let scroll_h = (win_h - TOOLBAR_H).max(1.0);
+    let track_h_px = (scroll_h - TRACK_H_MARGIN).max(120.0);
+    let track_height = SubPx::from_px(track_h_px.round() as i32);
     let mut effective_cfg = lab.cfg;
     if !wide {
         effective_cfg.gloss.margin_width = SubPx::from_px(160);
     }
-    let layout = lab.state.layout(&lab.blocks, &effective_cfg);
+    effective_cfg.scrollbar_track_height = track_height;
+    let doc_refs: Vec<&str> = lab.render_texts.iter().map(|s| s.as_str()).collect();
+    let layout = if lab.stage2_mode {
+        lab.state.layout_with_anchors(
+            &lab.blocks,
+            &doc_refs,
+            &lab.anchors,
+            &effective_cfg,
+        )
+    } else {
+        lab.state.layout(&lab.blocks, &effective_cfg)
+    };
     let page_pad = if wide { 48.0 } else { 20.0 };
-    let scroll_h = (win_h - TOOLBAR_H).max(1.0);
 
     let mode_btn = |key: &'static str, label: &'static str, active: bool| {
         el()
@@ -861,6 +1341,26 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
                 .on_press(|st: &mut ReaderState| st.pipeline_lab.apply_anim()),
         )
         .child(
+            mode_btn("pipe:btn:unified", "6 Unified", lab.mode_label.starts_with('6'))
+                .on_press(|st: &mut ReaderState| st.pipeline_lab.apply_unified()),
+        )
+        .child(
+            mode_btn(
+                "pipe:btn:wear-fold",
+                "7 Wear Fold",
+                lab.mode_label.starts_with('7'),
+            )
+            .on_press(|st: &mut ReaderState| st.pipeline_lab.apply_wear_fold()),
+        )
+        .child(
+            mode_btn(
+                "pipe:btn:anchor-drift",
+                "8 Anchor Drift",
+                lab.mode_label.starts_with('8'),
+            )
+            .on_press(|st: &mut ReaderState| st.pipeline_lab.apply_anchor_drift()),
+        )
+        .child(
             el()
                 .key("pipe:status")
                 .px(4.0)
@@ -902,7 +1402,7 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
                 end_block,
             } => {
                 for k in start_block..=end_block {
-                    body = body.child(render_block(lab, k, t.text));
+                    body = body.child(render_block(lab, &layout, k, t.text));
                     let mut anchored: Vec<(ScreenY, GlossId, SubPx)> = layout
                         .placements()
                         .iter()
@@ -944,6 +1444,56 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
             .px(0.0)
             .py(0.0)
             .gap(0.0);
+        if lab.stage2_mode && !layout.orphaned_anchors().is_empty() {
+            let mut panel = col()
+                .key("pipe:orphans")
+                .w_full()
+                .px(10.0)
+                .py(8.0)
+                .gap(6.0)
+                .radius(8.0)
+                .fill(oklch(0.975, 0.012, 55.0))
+                .border(1.5, oklch(0.70, 0.10, 55.0))
+                .role("region")
+                .label("Orphaned Excerpts")
+                .child(
+                    el()
+                        .key("pipe:orphans:title")
+                        .role("heading")
+                        .label("Orphaned Excerpts")
+                        .child(
+                            text("Orphaned Excerpts")
+                                .font(type_::LABEL)
+                                .color(oklch(0.38, 0.10, 45.0))
+                                .wrap()
+                                .w_full(),
+                        ),
+                );
+            for orphan in layout.orphaned_anchors() {
+                let quote_label = format!("#{} · {}", orphan.id.0, orphan.quote);
+                panel = panel.child(
+                    col()
+                        .key(format!("pipe:orphan:{}", orphan.id.0))
+                        .w_full()
+                        .gap(2.0)
+                        .px(8.0)
+                        .py(6.0)
+                        .radius(6.0)
+                        .fill(oklch(0.99, 0.006, 70.0))
+                        .border(1.0, oklch(0.76, 0.07, 55.0))
+                        .role("note")
+                        .label(&quote_label)
+                        .child(
+                            text(&quote_label)
+                                .font(type_::BODY)
+                                .color(oklch(0.28, 0.03, 45.0))
+                                .wrap()
+                                .w_full(),
+                        ),
+                );
+            }
+            gutter = gutter.child(panel);
+        }
         let mut margins: Vec<(ScreenY, GlossId, SubPx)> = layout
             .placements()
             .iter()
@@ -991,6 +1541,19 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
         .motion(Spring::NONE)
         .fill(t.bg)
         .child(col().w_full().h_full().child(toolbar).child(scroll_area));
+
+    if lab.stage2_mode {
+        let scrollbar_x = (win_w - TRACK_W - 22.0).max(0.0);
+        let scrollbar_y = TOOLBAR_H + 20.0;
+        root = root.child(
+            render_scrollbar(&layout, track_h_px).pin(
+                Some(scrollbar_x),
+                Some(scrollbar_y),
+                None,
+                None,
+            ),
+        );
+    }
 
     let overlay_x = page_pad + DOC_PAD_X;
     let overlay_w = DOC_WIDTH - 2.0 * DOC_PAD_X;
@@ -1062,6 +1625,56 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
             }
         }
         root = root.child(dim).child(card);
+    }
+
+    if lab.stage2_mode {
+        for h in layout.highlights() {
+            let tier = tier_label(h.tier);
+            let confidence_pct = h.confidence.0 / 100;
+            let band_label = format!(
+                "anchor #{} · block {} · {} · {}%",
+                h.id.0, h.block.0, tier, confidence_pct
+            );
+            let badge_label = format!("#{} · {} · {}%", h.id.0, tier, confidence_pct);
+            let y_px = TOOLBAR_H + h.block_y0.0.to_f32_px();
+            let h_px = h.block_height.to_f32_px().max(1.0);
+            let band = el()
+                .key(format!("pipe:highlight:{}", h.id.0))
+                .pin(Some(overlay_x), Some(y_px), None, None)
+                .w(overlay_w)
+                .h(h_px)
+                .radius(4.0)
+                .fill(oklch(0.80, 0.16, 88.0))
+                .opacity(0.18)
+                .border(1.5, oklch(0.62, 0.15, 72.0))
+                .role("mark")
+                .label(&band_label);
+            let (badge_x, badge_w) = if wide {
+                (page_pad + DOC_WIDTH + GUTTER_GAP, GUTTER_W)
+            } else {
+                (overlay_x, 208.0)
+            };
+            let badge_y = y_px + 4.0;
+            let badge = el()
+                .key(format!("pipe:highlight:{}:badge", h.id.0))
+                .pin(Some(badge_x), Some(badge_y), None, None)
+                .w(badge_w)
+                .px(6.0)
+                .py(2.0)
+                .radius(4.0)
+                .fill(oklch(0.97, 0.04, 88.0))
+                .border(1.0, oklch(0.62, 0.15, 72.0))
+                .role("status")
+                .label(&badge_label)
+                .child(
+                    text(&badge_label)
+                        .font(type_::LABEL)
+                        .color(oklch(0.34, 0.10, 68.0))
+                        .wrap()
+                        .w_full(),
+                );
+            root = root.child(band).child(badge);
+        }
     }
 
     root
