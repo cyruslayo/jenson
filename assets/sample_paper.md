@@ -2,7 +2,7 @@
 
 A scientific paper is rarely read the way a novel is read. We do not move through it in a single, uninterrupted sweep. We circle back to a definition, jump ahead to a figure, leave a question in the margin, and return weeks later expecting the page to remember where we stopped. The modern reading surface is often described as a container for text, but that description misses the most important part of the experience: a good page is a workspace for thinking [1].
 
-This essay is about what happens when we take that workspace seriously. It draws together three traditions that are usually discussed separately: the typography of the printed page, the link structure of hypertext, and the measured pragmatics of scientific computing. Each tradition offers a different answer to the same question, namely how should a reader's attention be supported rather than interrupted?
+This essay is about what happens when we take that workspace seriously. It draws together three traditions that are usually discussed separately: the typography of the printed page, the link structure of hypertext, and the measured pragmatics of scientific computing. Each tradition offers a different answer to the same question, namely how should a reader's attention be supported rather than interrupted [2]?
 
 ## 1. Reading Is Not Passive Reception
 
@@ -85,10 +85,19 @@ The result is a surface that can grow. Glosses can appear in the margin. Worn pa
 
 ## References
 
-[1] A. Reader, "The Margin as a Medium," Journal of Reading Interfaces, vol. 12, no. 2, pp. 41-58, 2019.
+[1] A. Reader, "The Margin as a Medium," Journal of Reading Interfaces, vol. 12, no. 2, pp. 41-58, 2019. See also [2] for the empirical account of active reading that informs this argument.
 
-[2] M. Scholar, "Active Reading and the Construction of Meaning," Studies in Textual Practice, vol. 8, no. 1, pp. 7-29, 2021.
+[2] M. Scholar, "Active Reading and the Construction of Meaning," Studies in Textual Practice, vol. 8, no. 1, pp. 7-29, 2021. A fuller taxonomy of annotation cues appears in [3].
 
-[3] K. Engineer, "Measured Pragmatics for Document Systems," Proceedings of the Symposium on Calm Computing, pp. 101-114, 2023.
+[3] K. Engineer, "Measured Pragmatics for Document Systems," Proceedings of the Symposium on Calm Computing, pp. 101-114, 2023. Formal bounds for these interfaces are collected in [4].
 
 [4] R. Verifier, "Bounds, Properties, and Quiet Software," Notes on Verified Systems, vol. 4, pp. 1-16, 2025.
+
+## Notation
+
+- **α** — A scaling coefficient in the unit interval that weights how strongly a new observation moves a running estimate.
+- **θ** — A bounded threshold, stored in the same fixed-point units as the quantity it gates.
+
+## Glossary
+
+- **span anchor** — A durable reference that binds a reading note to a quoted span and its surrounding context rather than to a pixel offset.

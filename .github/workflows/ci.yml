@@ -158,7 +158,7 @@ jobs:
         with:
           shared-key: rune-headless-windows
           cache-on-failure: true
-      - name: Run Rune headless smoke, fold, gloss, pipeline, saliency, and ui-m1 shell captures
+      - name: Run Rune headless smoke, fold, gloss, pipeline, saliency, ui-m1, and ui-m2 shell captures
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path verification/out | Out-Null
@@ -187,6 +187,15 @@ jobs:
           cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --script verification/out/ui_m1_scrolled.script.json --snap verification/out/ui_m1_scrolled.png --tree verification/out/ui_m1_scrolled.tree.json --at 0.5 --size 1280x800
           cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --snap verification/out/ui_m1_narrow.png --tree verification/out/ui_m1_narrow.tree.json --at 0.2 --size 760x800
           cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --snap verification/out/ui_m1_narrow_520.png --tree verification/out/ui_m1_narrow_520.tree.json --at 0.2 --size 520x800
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --snap verification/out/ui_m2_wide_quiet.png --tree verification/out/ui_m2_wide_quiet.tree.json --at 0.2 --size 1280x800
+          Set-Content -Path verification/out/ui_m2_margin_open.script.json -Encoding utf8 -Value '[{"t":0.05,"type":"click","key":"reader:cue:1:1"},{"t":0.35,"type":"click","key":"reader:cue:2:2"}]'
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --script verification/out/ui_m2_margin_open.script.json --snap verification/out/ui_m2_margin_open.png --tree verification/out/ui_m2_margin_open.tree.json --at 0.8 --size 1280x800
+          Set-Content -Path verification/out/ui_m2_narrow_interline.script.json -Encoding utf8 -Value '[{"t":0.05,"type":"click","key":"reader:cue:1:1"},{"t":0.4,"type":"resize","dw":-520,"dh":0,"dur":0.05}]'
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --script verification/out/ui_m2_narrow_interline.script.json --snap verification/out/ui_m2_narrow_interline.png --tree verification/out/ui_m2_narrow_interline.tree.json --at 0.9 --size 1280x800
+          Set-Content -Path verification/out/ui_m2_unravel.script.json -Encoding utf8 -Value '[{"t":0.05,"type":"click","key":"reader:cue:1:1"},{"t":0.35,"type":"click","key":"reader:gloss:cue:1:2"}]'
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --script verification/out/ui_m2_unravel.script.json --snap verification/out/ui_m2_unravel.png --tree verification/out/ui_m2_unravel.tree.json --at 0.8 --size 1280x800
+          Set-Content -Path verification/out/ui_m2_unravel_and_esc.script.json -Encoding utf8 -Value '[{"t":0.05,"type":"click","key":"reader:cue:1:1"},{"t":0.35,"type":"click","key":"reader:gloss:cue:1:2"},{"t":0.75,"type":"key","name":"Escape"}]'
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --script verification/out/ui_m2_unravel_and_esc.script.json --snap verification/out/ui_m2_unravel_and_esc.png --tree verification/out/ui_m2_unravel_and_esc.tree.json --at 1.2 --size 1280x800
 
           $expected = @(
             "m0_smoke.png", "m0_smoke.json", "scene_fold.png", "scene_fold.json",
@@ -211,7 +220,12 @@ jobs:
             "ui_m1_wide.png", "ui_m1_wide.tree.json",
             "ui_m1_scrolled.png", "ui_m1_scrolled.tree.json",
             "ui_m1_narrow.png", "ui_m1_narrow.tree.json",
-            "ui_m1_narrow_520.png", "ui_m1_narrow_520.tree.json"
+            "ui_m1_narrow_520.png", "ui_m1_narrow_520.tree.json",
+            "ui_m2_wide_quiet.png", "ui_m2_wide_quiet.tree.json",
+            "ui_m2_margin_open.png", "ui_m2_margin_open.tree.json",
+            "ui_m2_narrow_interline.png", "ui_m2_narrow_interline.tree.json",
+            "ui_m2_unravel.png", "ui_m2_unravel.tree.json",
+            "ui_m2_unravel_and_esc.png", "ui_m2_unravel_and_esc.tree.json"
           )
           foreach ($f in $expected) {
             $p = "verification/out/$f"
@@ -559,6 +573,84 @@ jobs:
             if ($b.textCut -eq $true) { throw "ui_m1_narrow_520 block $($b.key) text was cut" }
           }
           if (@($narrow520.elements | Where-Object { $_.rect[0] -lt -0.05 -or ($_.rect[0] + $_.rect[2]) -gt 520.05 }).Count -gt 0) { throw "ui_m1_narrow_520 has horizontal overflow" }
+
+          $m2q = Read-Tree "verification/out/ui_m2_wide_quiet.tree.json"
+          if (@($m2q.warnings).Count -gt 0) { throw "ui_m2_wide_quiet must have zero warnings" }
+          if (@($m2q.elements | Where-Object { $_.textCut -eq $true }).Count -gt 0) { throw "ui_m2_wide_quiet must have zero textCut warnings" }
+          if (@($m2q.elements | Where-Object { $_.rect[0] -lt -0.05 -or ($_.rect[0] + $_.rect[2]) -gt 1280.05 }).Count -gt 0) { throw "ui_m2_wide_quiet has horizontal overflow" }
+          if (Has-Key-Prefix $m2q "reader:gloss:margin:") { throw "ui_m2_wide_quiet must have zero open margin cards" }
+          if (Has-Key-Prefix $m2q "reader:gloss:interline:") { throw "ui_m2_wide_quiet must have zero open interline cards" }
+          if (Has-Key $m2q "reader:topbar:reset") { throw "ui_m2_wide_quiet must not mount Esc Close at rest" }
+          foreach ($k in @("reader:topbar", "reader:column", "reader:viewport", "reader:block:0", "reader:block:1")) { $null = Find-Rect $m2q $k }
+          $null = Find-Rect $m2q "reader:cue:1:1"
+          $null = Find-Rect $m2q "reader:cue:2:2"
+          if (-not (Has-Key-Prefix $m2q "reader:cue:")) { throw "ui_m2_wide_quiet must mount inline cues" }
+          $m2qblocks = @($m2q.elements | Where-Object { $_.key -match '^reader:block:\d+$' })
+          if ($m2qblocks.Count -lt 20) { throw "ui_m2_wide_quiet expected full sample paper blocks, got $($m2qblocks.Count)" }
+          $m2qtop = Find-Rect $m2q "reader:topbar"
+          if ([Math]::Abs($m2qtop[3] - 40.0) -gt 0.05) { throw "ui_m2_wide_quiet topbar height must remain 40px" }
+          $m2qcol = Find-Rect $m2q "reader:column"
+          if ([Math]::Abs($m2qcol[2] - 660.0) -gt 0.05) { throw "ui_m2_wide_quiet column must be 660px" }
+
+          $m2m = Read-Tree "verification/out/ui_m2_margin_open.tree.json"
+          if (@($m2m.warnings).Count -gt 0) { throw "ui_m2_margin_open must have zero warnings" }
+          if (@($m2m.elements | Where-Object { $_.textCut -eq $true }).Count -gt 0) { throw "ui_m2_margin_open must have zero textCut warnings" }
+          if (Has-Key-Prefix $m2m "reader:gloss:interline:") { throw "ui_m2_margin_open must not route to interline in wide mode" }
+          $m2c1 = Find-Rect $m2m "reader:gloss:margin:1"
+          $m2c2 = Find-Rect $m2m "reader:gloss:margin:2"
+          if ([Math]::Abs($m2c1[2] - 292.0) -gt 0.05 -or [Math]::Abs($m2c2[2] - 292.0) -gt 0.05) { throw "ui_m2_margin_open card width must be 292px" }
+          if (($m2c1[1] + $m2c1[3] + 12.0) -gt ($m2c2[1] + 0.05)) { throw "ui_m2_margin_open margin cards need >= 12px vertical separation" }
+          if (($m2c2[0] + $m2c2[2]) -gt (1280.0 - 12.0 - 24.0 + 0.05)) { throw "ui_m2_margin_open margin lane violates scrollbar clearance" }
+          if (-not (Has-Key $m2m "reader:topbar:reset")) { throw "ui_m2_margin_open must show Esc Close topbar hint" }
+          if (-not (Has-Key $m2m "reader:gloss:close:1") -or -not (Has-Key $m2m "reader:gloss:close:2")) { throw "ui_m2_margin_open cards must mount close buttons" }
+          foreach ($b in $m2qblocks) {
+            $r2 = Find-Rect $m2m $b.key
+            for ($i = 0; $i -lt 4; $i++) {
+              if ([Math]::Abs($b.rect[$i] - $r2[$i]) -gt 0.01) { throw "ui_m2_margin_open shifted body block $($b.key) on axis ${i}: $($b.rect[$i]) -> $($r2[$i])" }
+            }
+          }
+
+          $m2n = Read-Tree "verification/out/ui_m2_narrow_interline.tree.json"
+          if (@($m2n.warnings).Count -gt 0) { throw "ui_m2_narrow_interline must have zero warnings" }
+          if (@($m2n.elements | Where-Object { $_.textCut -eq $true }).Count -gt 0) { throw "ui_m2_narrow_interline must have zero textCut warnings" }
+          if (Has-Key-Prefix $m2n "reader:gloss:margin:") { throw "ui_m2_narrow_interline must have zero margin cards" }
+          $m2ncard = Find-Rect $m2n "reader:gloss:interline:1"
+          $m2na = Find-Rect $m2n "reader:block:1"
+          $m2nb = Find-Rect $m2n "reader:block:2"
+          $m2qa = Find-Rect $m2q "reader:block:1"
+          $m2qb2 = Find-Rect $m2q "reader:block:2"
+          if ([Math]::Abs($m2na[1] - $m2qa[1]) -gt 0.05) { throw "ui_m2_narrow_interline anchor block moved vertically: $($m2qa[1]) -> $($m2na[1])" }
+          if ([Math]::Abs($m2ncard[1] - ($m2na[1] + $m2na[3])) -gt 0.05) { throw "ui_m2_narrow_interline card not seated directly beneath anchor block" }
+          if ([Math]::Abs($m2nb[1] - ($m2qb2[1] + $m2ncard[3])) -gt 0.05) { throw "ui_m2_narrow_interline subsequent block shift must equal card height $($m2ncard[3])" }
+          if (-not (Has-Key $m2n "reader:topbar:reset")) { throw "ui_m2_narrow_interline must show Esc Close topbar hint" }
+          if (@($m2n.elements | Where-Object { $_.rect[0] -lt -0.05 -or ($_.rect[0] + $_.rect[2]) -gt 760.05 }).Count -gt 0) { throw "ui_m2_narrow_interline has horizontal overflow" }
+
+          $m2u = Read-Tree "verification/out/ui_m2_unravel.tree.json"
+          if (@($m2u.warnings).Count -gt 0) { throw "ui_m2_unravel must have zero warnings" }
+          if (@($m2u.elements | Where-Object { $_.textCut -eq $true }).Count -gt 0) { throw "ui_m2_unravel must have zero textCut warnings" }
+          $m2u1 = Find-Rect $m2u "reader:gloss:margin:1"
+          $m2u2 = Find-Rect $m2u "reader:gloss:margin:2"
+          if (($m2u1[1] + $m2u1[3]) -gt ($m2u2[1] + 0.05)) { throw "ui_m2_unravel nested cards overlap" }
+          if (-not (Has-Key $m2u "reader:gloss:cue:1:2")) { throw "ui_m2_unravel parent card must expose nested [2] cue" }
+          foreach ($b in $m2qblocks) {
+            $r2 = Find-Rect $m2u $b.key
+            for ($i = 0; $i -lt 4; $i++) {
+              if ([Math]::Abs($b.rect[$i] - $r2[$i]) -gt 0.01) { throw "ui_m2_unravel shifted body block $($b.key) on axis $i" }
+            }
+          }
+
+          $m2e = Read-Tree "verification/out/ui_m2_unravel_and_esc.tree.json"
+          if (@($m2e.warnings).Count -gt 0) { throw "ui_m2_unravel_and_esc must have zero warnings" }
+          if (@($m2e.elements | Where-Object { $_.textCut -eq $true }).Count -gt 0) { throw "ui_m2_unravel_and_esc must have zero textCut warnings" }
+          if (Has-Key-Prefix $m2e "reader:gloss:margin:") { throw "ui_m2_unravel_and_esc must close all margin cards" }
+          if (Has-Key-Prefix $m2e "reader:gloss:interline:") { throw "ui_m2_unravel_and_esc must close all interline cards" }
+          if (Has-Key $m2e "reader:topbar:reset") { throw "ui_m2_unravel_and_esc must remove Esc Close hint" }
+          foreach ($b in $m2qblocks) {
+            $r2 = Find-Rect $m2e $b.key
+            for ($i = 0; $i -lt 4; $i++) {
+              if ([Math]::Abs($b.rect[$i] - $r2[$i]) -gt 0.01) { throw "ui_m2_unravel_and_esc baseline block $($b.key) axis ${i} mismatch: $($b.rect[$i]) -> $($r2[$i])" }
+            }
+          }
 
       - name: Upload headless artifacts
         if: always()

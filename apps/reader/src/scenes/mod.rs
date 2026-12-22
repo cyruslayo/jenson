@@ -88,7 +88,7 @@ pub const SCENES: &[(&str, SceneEnter)] = &[
 
 pub fn poll(s: &mut ReaderState, t_sec: f64, tx: &mut Tx) -> bool {
     match s.scene {
-        SceneId::Reader => crate::reader::poll(s),
+        SceneId::Reader => crate::reader::poll(s, t_sec, tx),
         SceneId::Fold => fold::poll(s, t_sec, tx),
         SceneId::Gloss => gloss::poll(s, t_sec, tx),
         SceneId::Pipeline => pipeline::poll(s, t_sec, tx),

@@ -205,10 +205,14 @@ fn citation_len(s: &str) -> Option<usize> {
         return None;
     }
     let mut j = 1usize;
+    if bytes.get(j) == Some(&b'^') {
+        j += 1;
+    }
+    let digits_start = j;
     while j < bytes.len() && bytes[j].is_ascii_digit() {
         j += 1;
     }
-    if j > 1 && bytes.get(j) == Some(&b']') {
+    if j > digits_start && bytes.get(j) == Some(&b']') {
         Some(j + 1)
     } else {
         None

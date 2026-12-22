@@ -1,22 +1,33 @@
-//! UI Milestone 1: the paper-quiet Markdown reader shell.
+//! UI Milestone 1 + Milestone 2: the paper-quiet Markdown reader shell with clickable margin and
+//! interline glosses.
 //!
 //! When `apps/reader` launches without `--scene`, this module owns the default surface: a warm
-//! paper page, a quiet 40 px top bar (title and reading progress), a 660 px reading column, and a
-//! proportional right-edge scrollbar. CI scene labs remain untouched and continue to run through
-//! `--scene smoke|fold|gloss|pipeline|saliency`.
+//! paper page, a quiet 40 px top bar (title and reading progress), a 660 px reading column, a
+//! proportional right-edge scrollbar, and (in Milestone 2) real Markdown reference/notation glosses
+//! driven by the verified `fluid-gloss` fixed-point engine. CI scene labs remain untouched and
+//! continue to run through `--scene smoke|fold|gloss|pipeline|saliency`.
 
+pub mod gloss;
 pub mod markdown;
+pub mod metrics;
 
 use std::cell::Cell;
 use std::path::Path;
 use std::rc::Rc;
 
+use fluid_gloss::{
+    BaseBlockSpan, BaseY, BlockId, GlossConfig, GlossEntry, GlossId, GlossOp, GlossState,
+    GradientStage, Millis, PlacementPreference, PlacedGloss, ResolvedPlacement, SubPx,
+    UnravelResult,
+};
 use rune::{
-    Color, Cx, El, Family, Key, KeyEvent, ScrollPos, ScrollSpec, Span, SpanBox, Spring, TextCase,
-    TextStyle, Tx, WheelEvent, col, el, rich, row, text,
+    Color, Cx, El, Family, InlineAlign, InlineBox, Key, KeyEvent, Link, LinkPaint, ScrollPos,
+    ScrollSpec, Span, SpanBox, Spring, TextCase, TextStyle, Tx, WheelEvent, col, el, rich, row,
+    text,
 };
 
 use crate::scenes::{ReaderState, SceneId};
+use gloss::{Cue, CueKind, GlossDef, GlossDocument};
 use markdown::{Block, BlockKind, parse_markdown};
 
 /// Bundled default document. Kept at the repository root so it is shared with tooling and docs.
@@ -57,8 +68,11 @@ pub const APP_FONTS: &[&[u8]] = &[
 
 pub const TOPBAR_H: f32 = 40.0;
 pub const COLUMN_W: f32 = 660.0;
+#[allow(dead_code)]
 pub const WIDE_MIN_WIDTH: f32 = 1060.0;
+#[allow(dead_code)]
 pub const WIDE_LEFT_FRACTION: f32 = 0.15;
+#[allow(dead_code)]
 pub const WIDE_LEFT_MIN: f32 = 96.0;
 pub const NARROW_PAD_X: f32 = 32.0;
 pub const SCROLLBAR_W: f32 = 12.0;
@@ -76,6 +90,11 @@ pub const HEADER_TRACKING_EM: f32 = 0.08;
 pub const HEADER_FONT_SIZE: f32 = 12.0;
 pub const LIST_MARKER_INDENT: f32 = 30.0;
 pub const LIST_MARKER_GAP: f32 = 6.0;
+
+/// Width reserved for the conditional `Esc · Close` top-bar action.
+pub const TOP_HINT_W: f32 = 76.0;
+/// Fixed line box height for prose inline cue slots (matches body leading).
+pub const CUE_LINE_H: f32 = 28.0;
 
 pub fn paper() -> Color {
     Color::srgb(0xF9F7F2)
@@ -106,6 +125,24 @@ pub fn thumb_color() -> Color {
 }
 pub fn thumb_hover_color() -> Color {
     Color::srgb(0x9E988B)
+}
+pub fn cue_ink() -> Color {
+    Color::srgb(0x5C5449)
+}
+pub fn accent_ink() -> Color {
+    Color::srgb(0x7A4E2D)
+}
+pub fn card_bg() -> Color {
+    Color::srgb(0xF4F1EA)
+}
+pub fn card_border() -> Color {
+    Color::srgb(0xE5DFD3)
+}
+pub fn card_body_ink() -> Color {
+    Color::srgb(0x2A2723)
+}
+pub fn term_underline() -> Color {
+    Color::srgb(0xC8BFB0)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -177,6 +214,7 @@ pub enum ScrollCommand {
     Bottom,
 }
 
+#[allow(dead_code)]
 pub fn is_wide_width(win_w: f32) -> bool {
     win_w.is_finite() && win_w >= WIDE_MIN_WIDTH
 }
@@ -188,6 +226,7 @@ pub fn is_wide_width(win_w: f32) -> bool {
 /// the right for future marginalia and the scrollbar rail. Narrow: the available width minus
 /// 32 px on each side, capped at 660 px and centered, staying clear of the 12 px rail down to
 /// 520 px.
+#[allow(dead_code)]
 pub fn column_geometry(win_w: f32) -> ColumnGeometry {
     let w = if win_w.is_finite() { win_w.max(0.0) } else { 0.0 };
     if is_wide_width(w) {
@@ -208,6 +247,49 @@ pub fn column_geometry(win_w: f32) -> ColumnGeometry {
             page_pad,
             column_w,
         }
+    }
+}
+
+/// UI Milestone 2 reader column geometry: the `1120 px` wide-margin breakpoint with a left
+/// breathing margin easing from `64 px` to `192 px`, and M1-identical centered narrow columns
+/// below `1120 px`.
+pub fn reader_column_geometry(win_w: f32) -> ColumnGeometry {
+    let w = if win_w.is_finite() { win_w.max(0.0) } else { 0.0 };
+    if gloss::is_margin_mode(w) {
+        ColumnGeometry {
+            wide: true,
+            page_pad: gloss::margin_left(w),
+            column_w: COLUMN_W,
+        }
+    } else {
+        let available = (w - 2.0 * NARROW_PAD_X).max(0.0);
+        let rail_x = (w - SCROLLBAR_W).max(0.0);
+        let rail_bounded = (rail_x - RAIL_CLEARANCE - NARROW_PAD_X).max(0.0);
+        let column_w = available.min(rail_bounded).min(COLUMN_W);
+        let page_pad = ((w - column_w) * 0.5).max(0.0);
+        ColumnGeometry {
+            wide: false,
+            page_pad,
+            column_w,
+        }
+    }
+}
+
+/// Effective `fluid-gloss` configuration for the current viewport mode.
+pub fn gloss_config(margin_mode: bool) -> GlossConfig {
+    GlossConfig {
+        margin_width: if margin_mode {
+            SubPx::from_px(gloss::MARGIN_CARD_W as i32)
+        } else {
+            SubPx::from_px(160)
+        },
+        min_margin_width: SubPx::from_px(gloss::MARGIN_CARD_W as i32),
+        margin_gap: SubPx::from_px(12),
+        interline_pad: SubPx::from_px(gloss::INTERLINE_PAD_PX as i32),
+        // Root glosses always keep their margin lane in wide mode; they stack instead of
+        // drifting into the prose column.
+        max_margin_drift: SubPx::from_px(4096),
+        anim_duration: Millis(gloss::GLOSS_ANIM_MS),
     }
 }
 
@@ -350,6 +432,22 @@ pub struct ReaderShell {
     pub leading_h1: bool,
     /// Document-space bottom of the opening H1 (window y + scroll offset), measured by layout.
     pub h1_bottom_doc: f32,
+    /// Parsed references, notation/glossary entries, and prose-only cues per block.
+    pub gloss_doc: GlossDocument,
+    /// Verified fixed-point gloss state machine (`crates/fluid-gloss`).
+    pub gloss_state: GlossState,
+    /// Measured base block spans fed into `fluid-gloss` (document-load / width-change only).
+    pub gloss_blocks: Vec<BaseBlockSpan>,
+    pub measured_width: f32,
+    pub pending_measure_width: f32,
+    pub pending_measures: Vec<Option<(f32, f32)>>,
+    pub measure_sync_pending: bool,
+    /// Last viewport width observed by the view (read by poll for resize refresh).
+    pub view_width: Cell<f32>,
+    pub gloss_refresh_width: f32,
+    pub gloss_last_t_sec: Option<f64>,
+    /// Card that most recently hit `MAX_UNRAVEL_DEPTH`; renders a subtle `Depth limit` note.
+    pub depth_limit_notice: Option<GlossId>,
 }
 
 /// Whether the uppercase running title should be shown for the current scroll state.
@@ -393,6 +491,17 @@ impl ReaderShell {
             metrics: Rc::new(Cell::new(ScrollMetrics::default())),
             leading_h1: false,
             h1_bottom_doc: 0.0,
+            gloss_doc: GlossDocument::default(),
+            gloss_state: GlossState::new(),
+            gloss_blocks: Vec::new(),
+            measured_width: 0.0,
+            pending_measure_width: 0.0,
+            pending_measures: Vec::new(),
+            measure_sync_pending: false,
+            view_width: Cell::new(0.0),
+            gloss_refresh_width: 0.0,
+            gloss_last_t_sec: None,
+            depth_limit_notice: None,
         }
     }
 
@@ -414,7 +523,8 @@ impl ReaderShell {
                 detail: "the file contains only whitespace".to_string(),
             });
         }
-        let blocks = parse_markdown(source);
+        let body_source = gloss::strip_footnote_definition_lines(source);
+        let blocks = parse_markdown(&body_source);
         if blocks.is_empty() {
             return Self::with_error(LoadError {
                 kind: LoadErrorKind::Empty,
@@ -422,6 +532,7 @@ impl ReaderShell {
                 detail: "no readable Markdown blocks were found".to_string(),
             });
         }
+        let gloss_doc = gloss::parse_gloss_document(source, &blocks);
         let title = blocks
             .iter()
             .find_map(|block| (block.heading_level() == Some(1)).then(|| block.label.clone()))
@@ -437,6 +548,17 @@ impl ReaderShell {
             metrics: Rc::new(Cell::new(ScrollMetrics::default())),
             leading_h1,
             h1_bottom_doc: 0.0,
+            gloss_doc,
+            gloss_state: GlossState::new(),
+            gloss_blocks: Vec::new(),
+            measured_width: 0.0,
+            pending_measure_width: 0.0,
+            pending_measures: Vec::new(),
+            measure_sync_pending: false,
+            view_width: Cell::new(0.0),
+            gloss_refresh_width: 0.0,
+            gloss_last_t_sec: None,
+            depth_limit_notice: None,
         }
     }
 
@@ -485,6 +607,304 @@ impl ReaderShell {
         }
     }
 
+    fn current_gloss_width(&self) -> f32 {
+        let w = self.view_width.get();
+        if w.is_finite() && w > 0.0 {
+            w
+        } else {
+            1280.0
+        }
+    }
+
+    /// Records one block's Rune-measured rect. Measurements are accepted strictly for the
+    /// current viewport width (document load or viewport-width change), never on mid-scroll moves.
+    pub fn record_block_layout(&mut self, idx: usize, rect: [f32; 4]) {
+        if self.error.is_some() || idx >= self.blocks.len() {
+            return;
+        }
+        let width = self.view_width.get();
+        if !width.is_finite() || width <= 0.0 {
+            return;
+        }
+        if self.gloss_blocks.len() == self.blocks.len()
+            && (self.measured_width - width).abs() < 0.01
+            && self.pending_measure_width == 0.0
+        {
+            return;
+        }
+        if (self.pending_measure_width - width).abs() > 0.01
+            || self.pending_measures.len() != self.blocks.len()
+        {
+            self.pending_measure_width = width;
+            self.pending_measures = vec![None; self.blocks.len()];
+        }
+        let top_doc = rect[1] + self.scroll_y - TOPBAR_H;
+        let height = rect[3];
+        if top_doc.is_finite() && height.is_finite() {
+            self.pending_measures[idx] = Some((top_doc.max(0.0), height.max(0.0)));
+        }
+        if self.pending_measures.iter().all(|m| m.is_some()) {
+            let mut spans = Vec::with_capacity(self.blocks.len());
+            for (i, measure) in self.pending_measures.iter().enumerate() {
+                if let Some((top, h)) = *measure {
+                    spans.push(BaseBlockSpan::new(
+                        BlockId(i as u32),
+                        BaseY(gloss::subpx_from_px(top)),
+                        gloss::subpx_from_px(h),
+                    ));
+                }
+            }
+            if spans.len() == self.blocks.len() {
+                self.gloss_blocks = spans;
+                self.measured_width = width;
+                self.pending_measure_width = 0.0;
+                self.pending_measures.clear();
+                self.measure_sync_pending = true;
+            }
+        }
+    }
+
+    /// Applies `fluid-gloss`'s anchor-preserving `scroll_delta` when it is non-zero (interline
+    /// expansions anchored above the viewport). Normal anchor-block openings yield `SubPx(0)`
+    /// because the card is seated directly beneath its stationary anchor paragraph.
+    fn apply_gloss_scroll_delta(&mut self, delta: SubPx, tx: &mut Tx) {
+        let px = delta.to_f32_px();
+        if !px.is_finite() || px.abs() < 0.01 {
+            return;
+        }
+        let max = self.metrics.get().max_y.max(0.0);
+        let next = clamp_scroll(self.scroll_y + px, max);
+        self.scroll_y = next;
+        tx.scroll_to_instant("reader:viewport", 0.0, next);
+    }
+
+    pub fn gloss_is_open(&self, id: GlossId) -> bool {
+        self.gloss_state
+            .entry(id)
+            .is_some_and(|entry| !entry.is_closing() && entry.current_bps.0 > 0)
+    }
+
+    pub fn has_glosses(&self) -> bool {
+        self.gloss_state
+            .entries()
+            .iter()
+            .any(|entry| entry.current_bps.0 > 0 || entry.target_bps.0 > 0)
+    }
+
+    fn apply_entry_content_height(
+        &mut self,
+        cfg: &GlossConfig,
+        entry: GlossEntry,
+        new_height: SubPx,
+    ) -> bool {
+        if entry.content_height == new_height {
+            return false;
+        }
+        let op = GlossOp::Open {
+            id: entry.id,
+            anchor_block: entry.anchor_block,
+            parent: entry.parent,
+            stage: entry.stage,
+            content_height: new_height,
+            preference: entry.preference,
+        };
+        let _ = self
+            .gloss_state
+            .commit(&self.gloss_blocks, cfg, op, None);
+        true
+    }
+
+    /// Recomputes open card heights for a new viewport width/mode (layout-width changes only).
+    fn refresh_gloss_content_heights(&mut self, win_w: f32) -> bool {
+        if self.gloss_state.entries().is_empty() {
+            return false;
+        }
+        let margin_mode = gloss::is_margin_mode(win_w);
+        let column_w = reader_column_geometry(win_w).column_w;
+        let cfg = gloss_config(margin_mode);
+        let entries: Vec<GlossEntry> = self.gloss_state.entries().to_vec();
+        let mut changed = false;
+        for entry in entries {
+            if entry.is_closing() {
+                continue;
+            }
+            let Some(def) = self.gloss_doc.def(entry.id).cloned() else {
+                continue;
+            };
+            let notice = self.depth_limit_notice == Some(entry.id);
+            let new_h = gloss::content_height_for(
+                &def,
+                margin_mode,
+                column_w,
+                entry.depth,
+                notice,
+            );
+            if self.apply_entry_content_height(&cfg, entry, new_h) {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn clear_depth_notice(&mut self, cfg: &GlossConfig, win_w: f32) {
+        let Some(id) = self.depth_limit_notice.take() else {
+            return;
+        };
+        let Some(entry) = self.gloss_state.entry(id).copied() else {
+            return;
+        };
+        if entry.is_closing() {
+            return;
+        }
+        let Some(def) = self.gloss_doc.def(id).cloned() else {
+            return;
+        };
+        let margin_mode = gloss::is_margin_mode(win_w);
+        let column_w = reader_column_geometry(win_w).column_w;
+        let new_h = gloss::content_height_for(&def, margin_mode, column_w, entry.depth, false);
+        self.apply_entry_content_height(cfg, entry, new_h);
+    }
+
+    /// Clicking a document inline cue toggles its gloss, or re-anchors it when clicked from a
+    /// different paragraph.
+    pub fn toggle_cue(&mut self, block_idx: usize, gloss_id: GlossId, tx: &mut Tx) {
+        let win_w = self.current_gloss_width();
+        let margin_mode = gloss::is_margin_mode(win_w);
+        let column_w = reader_column_geometry(win_w).column_w;
+        let cfg = gloss_config(margin_mode);
+        self.clear_depth_notice(&cfg, win_w);
+        let Some(def) = self.gloss_doc.def(gloss_id).cloned() else {
+            return;
+        };
+        let existing = self.gloss_state.entry(gloss_id).copied();
+        if let Some(entry) = existing
+            && !entry.is_closing()
+            && entry.parent.is_none()
+            && entry.anchor_block == block_idx
+        {
+            let _ = self
+                .gloss_state
+                .commit(&self.gloss_blocks, &cfg, GlossOp::Close(gloss_id), None);
+            tx.instant();
+            return;
+        }
+        let content_h = gloss::content_height_for(&def, margin_mode, column_w, 0, false);
+        let op = GlossOp::Open {
+            id: gloss_id,
+            anchor_block: block_idx,
+            parent: None,
+            stage: GradientStage::Excerpt,
+            content_height: content_h,
+            preference: PlacementPreference::Auto,
+        };
+        let result = self.gloss_state.commit(
+            &self.gloss_blocks,
+            &cfg,
+            op,
+            Some(BlockId(block_idx as u32)),
+        );
+        if result.result == UnravelResult::Applied {
+            self.apply_gloss_scroll_delta(result.scroll_delta, tx);
+            tx.instant();
+        }
+    }
+
+    /// Clicking a nested citation cue inside an open card unravels a 2nd-degree gloss or shows a
+    /// subtle `Depth limit` note when `fluid-gloss` reaches `MAX_UNRAVEL_DEPTH`.
+    pub fn open_nested_cue(&mut self, parent_id: GlossId, child_id: GlossId, tx: &mut Tx) {
+        let win_w = self.current_gloss_width();
+        let margin_mode = gloss::is_margin_mode(win_w);
+        let column_w = reader_column_geometry(win_w).column_w;
+        let cfg = gloss_config(margin_mode);
+        self.clear_depth_notice(&cfg, win_w);
+        let Some(parent) = self.gloss_state.entry(parent_id).copied() else {
+            return;
+        };
+        if parent.is_closing() {
+            return;
+        }
+        let Some(child_def) = self.gloss_doc.def(child_id).cloned() else {
+            return;
+        };
+        if let Some(existing) = self.gloss_state.entry(child_id).copied()
+            && !existing.is_closing()
+            && existing.parent == Some(parent_id)
+        {
+            let _ = self
+                .gloss_state
+                .commit(&self.gloss_blocks, &cfg, GlossOp::Close(child_id), None);
+            tx.instant();
+            return;
+        }
+        let child_depth = parent.depth.saturating_add(1);
+        let content_h = gloss::content_height_for(&child_def, margin_mode, column_w, child_depth, false);
+        let op = GlossOp::Open {
+            id: child_id,
+            anchor_block: parent.anchor_block,
+            parent: Some(parent_id),
+            stage: GradientStage::Excerpt,
+            content_height: content_h,
+            preference: PlacementPreference::Auto,
+        };
+        let result = self.gloss_state.commit(
+            &self.gloss_blocks,
+            &cfg,
+            op,
+            Some(BlockId(parent.anchor_block as u32)),
+        );
+        match result.result {
+            UnravelResult::DepthLimitReached => {
+                self.depth_limit_notice = Some(parent_id);
+                if let Some(parent_entry) = self.gloss_state.entry(parent_id).copied()
+                    && !parent_entry.is_closing()
+                    && let Some(parent_def) = self.gloss_doc.def(parent_id).cloned()
+                {
+                    let new_h = gloss::content_height_for(
+                        &parent_def,
+                        margin_mode,
+                        column_w,
+                        parent_entry.depth,
+                        true,
+                    );
+                    self.apply_entry_content_height(&cfg, parent_entry, new_h);
+                }
+                tx.instant();
+            }
+            UnravelResult::Applied => {
+                self.apply_gloss_scroll_delta(result.scroll_delta, tx);
+                tx.instant();
+            }
+            _ => {}
+        }
+    }
+
+    /// Card `×`: closes that gloss (and any child attached to it).
+    pub fn close_gloss(&mut self, gloss_id: GlossId, tx: &mut Tx) {
+        let win_w = self.current_gloss_width();
+        let cfg = gloss_config(gloss::is_margin_mode(win_w));
+        self.clear_depth_notice(&cfg, win_w);
+        if self.gloss_state.entry(gloss_id).is_some() {
+            let _ = self
+                .gloss_state
+                .commit(&self.gloss_blocks, &cfg, GlossOp::Close(gloss_id), None);
+            tx.instant();
+        }
+    }
+
+    /// `Esc` / top-bar `Esc · Close`: closes every open gloss and restores the quiet page.
+    pub fn close_all_glosses(&mut self, tx: &mut Tx) {
+        if self.gloss_state.entries().is_empty() {
+            return;
+        }
+        let win_w = self.current_gloss_width();
+        let cfg = gloss_config(gloss::is_margin_mode(win_w));
+        self.depth_limit_notice = None;
+        let _ = self
+            .gloss_state
+            .commit(&self.gloss_blocks, &cfg, GlossOp::CloseAll, None);
+        tx.instant();
+    }
+
     pub fn sync_metrics(&mut self) -> bool {
         let next = self.metrics.get();
         if next != self.last_metrics {
@@ -518,11 +938,48 @@ pub fn init_app() -> ReaderState {
     }
 }
 
-pub fn poll(s: &mut ReaderState) -> bool {
-    s.reader.sync_metrics()
+pub fn poll(s: &mut ReaderState, t_sec: f64, _tx: &mut Tx) -> bool {
+    let mut changed = s.reader.sync_metrics();
+    if s.reader.measure_sync_pending {
+        s.reader.measure_sync_pending = false;
+        changed = true;
+    }
+    let view_width = s.reader.view_width.get();
+    if view_width.is_finite()
+        && view_width > 0.0
+        && (view_width - s.reader.gloss_refresh_width).abs() > 0.01
+    {
+        s.reader.gloss_refresh_width = view_width;
+        if s.reader.refresh_gloss_content_heights(view_width) {
+            changed = true;
+        }
+    }
+    let prev = s.reader.gloss_last_t_sec.replace(t_sec);
+    let dt_ms = match prev {
+        Some(p) if t_sec > p => (((t_sec - p) * 1000.0).round().max(0.0) as u64).max(1),
+        _ => 0,
+    };
+    let was_animating = s
+        .reader
+        .gloss_state
+        .entries()
+        .iter()
+        .any(|entry| entry.is_animating());
+    let animating = s.reader.gloss_state.step(Millis(dt_ms));
+    if was_animating || animating {
+        changed = true;
+    }
+    changed
 }
 
 pub fn on_key(s: &mut ReaderState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if matches!(ev.key, Key::Escape) {
+        if s.reader.has_glosses() || !s.reader.gloss_state.entries().is_empty() {
+            s.reader.close_all_glosses(tx);
+            return true;
+        }
+        return false;
+    }
     let viewport_h = {
         let m = s.reader.metrics.get();
         if m.viewport_h > 0.0 {
@@ -566,20 +1023,190 @@ fn on_scrollbar_press(shell: &mut ReaderShell, tx: &mut Tx) {
     shell.apply_scroll(target, tx);
 }
 
-fn inline_element(block: &Block, font: TextStyle, color: Color) -> El {
+fn card_header_font() -> TextStyle {
+    TextStyle::new(11.5, 500.0)
+        .family(Family::Named(HEADER_SANS_FAMILY))
+        .lh(16.0)
+        .tracking(11.5 * 0.06)
+}
+
+fn card_body_font() -> TextStyle {
+    serif_font(gloss::CARD_BODY_SIZE, 400.0, gloss::CARD_BODY_LH)
+}
+
+fn citation_cue_font() -> TextStyle {
+    serif_font(15.5, 400.0, CUE_LINE_H)
+}
+
+fn top_hint_font() -> TextStyle {
+    TextStyle::new(11.5, 500.0)
+        .family(Family::Named(HEADER_SANS_FAMILY))
+        .lh(16.0)
+}
+
+fn close_glyph_font() -> TextStyle {
+    TextStyle::new(14.0, 400.0)
+        .family(Family::Named(HEADER_SANS_FAMILY))
+        .lh(16.0)
+}
+
+fn document_cue_el(
+    shell: &ReaderShell,
+    block_idx: usize,
+    cue: &Cue,
+    base_font: TextStyle,
+    base_color: Color,
+) -> El {
+    let open = shell.gloss_is_open(cue.gloss_id);
+    let accent = accent_ink();
+    let (font, rest_color, underline_rest) = match cue.kind {
+        CueKind::Citation => {
+            let color = if open { accent } else { cue_ink() };
+            let underline = if open { Some(accent) } else { None };
+            (citation_cue_font(), color, underline)
+        }
+        CueKind::Term => {
+            let color = if open { accent } else { base_color };
+            let underline = Some(if open { accent } else { term_underline() });
+            (base_font, color, underline)
+        }
+    };
+    let display = cue.display.clone();
+    let len = display.len();
+    let mut span = Span::new(0, len).color(rest_color);
+    if let Some(u) = underline_rest {
+        span = span.underline(u);
+    }
+    let gloss_id = cue.gloss_id;
+    let link_id = format!("cue:{}:{}", block_idx, gloss_id.0);
+    let label = display.clone();
+    let link = Link::new(0..len, link_id)
+        .label(label.clone())
+        .hover(LinkPaint::new().color(accent).underline(accent))
+        .pressed(LinkPaint::new().color(accent).underline(accent));
+    text(display)
+        .key(format!("reader:cue:{}:{}", block_idx, gloss_id.0))
+        .role("button")
+        .label(label)
+        .font(font)
+        .color(rest_color)
+        .spans(vec![span])
+        .link(link)
+        .on_link(move |st: &mut ReaderState, _id: &str, tx: &mut Tx| {
+            st.reader.toggle_cue(block_idx, gloss_id, tx);
+        })
+}
+
+fn nested_cue_el(shell: &ReaderShell, parent_id: GlossId, cue: &Cue) -> El {
+    let open = shell.gloss_is_open(cue.gloss_id);
+    let accent = accent_ink();
+    let underline = if open { accent } else { term_underline() };
+    let display = cue.display.clone();
+    let len = display.len();
+    let span = Span::new(0, len)
+        .color(accent)
+        .underline(underline);
+    let child_id = cue.gloss_id;
+    let link_id = format!("gloss-cue:{}:{}", parent_id.0, child_id.0);
+    let label = display.clone();
+    let link = Link::new(0..len, link_id)
+        .label(label.clone())
+        .hover(LinkPaint::new().color(accent).underline(accent))
+        .pressed(LinkPaint::new().color(accent).underline(accent));
+    text(display)
+        .key(format!(
+            "reader:gloss:cue:{}:{}",
+            parent_id.0, child_id.0
+        ))
+        .role("button")
+        .label(label)
+        .font(card_body_font())
+        .color(accent)
+        .spans(vec![span])
+        .link(link)
+        .on_link(move |st: &mut ReaderState, _id: &str, tx: &mut Tx| {
+            st.reader.open_nested_cue(parent_id, child_id, tx);
+        })
+}
+
+#[derive(Clone, Copy)]
+struct CueTextStyle {
+    font: TextStyle,
+    color: Color,
+    size: f32,
+    italic: bool,
+}
+
+fn attach_cues_to_text(
+    shell: &ReaderShell,
+    block_idx: usize,
+    mut el: El,
+    offset: usize,
+    style: CueTextStyle,
+) -> El {
+    let Some(cues) = shell.gloss_doc.cue_blocks.get(block_idx) else {
+        return el;
+    };
+    if cues.is_empty() {
+        return el;
+    }
+    let mut ranges = Vec::with_capacity(cues.len());
+    let mut children = Vec::with_capacity(cues.len());
+    for cue in cues {
+        ranges.push(offset + cue.start..offset + cue.end);
+        let child = document_cue_el(shell, block_idx, cue, style.font, style.color);
+        children.push((offset + cue.start, cue, child));
+    }
+    el = el.conceal(ranges);
+    for (at, cue, child) in children {
+        let width = gloss::cue_slot_width(&cue.display, cue.kind, style.size, style.italic);
+        let slot = InlineBox::new(width, CUE_LINE_H).align(InlineAlign::TextCenter);
+        el = el.inline(at, slot, child);
+    }
+    el
+}
+
+fn inline_element(
+    shell: &ReaderShell,
+    idx: usize,
+    block: &Block,
+    font: TextStyle,
+    color: Color,
+    base_size: f32,
+    italic: bool,
+) -> El {
     let el = if block.spans.is_empty() {
         text(block.text.as_str())
     } else {
         rich(block.text.as_str(), block.spans.clone())
     };
-    el.font(font)
+    let el = el
+        .font(font)
         .color(color)
         .wrap()
         .wrap_anywhere()
-        .w_full()
+        .w_full();
+    attach_cues_to_text(
+        shell,
+        idx,
+        el,
+        0,
+        CueTextStyle {
+            font,
+            color,
+            size: base_size,
+            italic,
+        },
+    )
 }
 
-fn render_block(idx: usize, block: &Block, margin_top: f32, margin_bottom: f32) -> El {
+fn render_block(
+    shell: &ReaderShell,
+    idx: usize,
+    block: &Block,
+    margin_top: f32,
+    margin_bottom: f32,
+) -> El {
     let key = format!("reader:block:{idx}");
     let base = col()
         .key(key)
@@ -591,33 +1218,49 @@ fn render_block(idx: usize, block: &Block, margin_top: f32, margin_bottom: f32) 
             .role("heading")
             .label(block.label.clone())
             .child(inline_element(
+                shell,
+                idx,
                 block,
                 serif_font(30.0, 600.0, 38.0),
                 ink(),
+                30.0,
+                false,
             )),
         BlockKind::Heading(2) => base
             .role("heading")
             .label(block.label.clone())
             .child(inline_element(
+                shell,
+                idx,
                 block,
                 serif_font(22.0, 500.0, 28.0),
                 ink(),
+                22.0,
+                false,
             )),
         BlockKind::Heading(_) => base
             .role("heading")
             .label(block.label.clone())
             .child(inline_element(
+                shell,
+                idx,
                 block,
                 serif_font(18.0, 400.0, 28.0).italic(),
                 ink(),
+                18.0,
+                true,
             )),
         BlockKind::Paragraph => base
             .role("paragraph")
             .label(block.label.clone())
             .child(inline_element(
+                shell,
+                idx,
                 block,
                 serif_font(18.0, 400.0, 28.0),
                 ink(),
+                18.0,
+                false,
             )),
         BlockKind::Quote => base
             .pl(26.5)
@@ -626,9 +1269,13 @@ fn render_block(idx: usize, block: &Block, margin_top: f32, margin_bottom: f32) 
             .role("blockquote")
             .label(block.label.clone())
             .child(inline_element(
+                shell,
+                idx,
                 block,
                 serif_font(17.0, 400.0, 28.0).italic(),
                 quote_ink(),
+                17.0,
+                true,
             )),
         BlockKind::ListItem { marker, .. } => {
             let marker_len = marker.len();
@@ -649,14 +1296,27 @@ fn render_block(idx: usize, block: &Block, margin_top: f32, margin_bottom: f32) 
             let marker_box = SpanBox::new()
                 .pad_x(lead, LIST_MARKER_GAP)
                 .pad_y(0.0, 0.0);
+            let list_font = serif_font(18.0, 400.0, 28.0);
             let text_el = rich(content.as_str(), spans)
-                .font(serif_font(18.0, 400.0, 28.0))
+                .font(list_font)
                 .color(ink())
                 .wrap()
                 .wrap_anywhere()
                 .w_full()
                 .text_indent(-LIST_MARKER_INDENT)
                 .span_box(0..marker_len, marker_box);
+            let text_el = attach_cues_to_text(
+                shell,
+                idx,
+                text_el,
+                marker_len,
+                CueTextStyle {
+                    font: list_font,
+                    color: ink(),
+                    size: 18.0,
+                    italic: false,
+                },
+            );
             base.role("listitem")
                 .label(block.label.clone())
                 .child(text_el)
@@ -676,6 +1336,178 @@ fn render_block(idx: usize, block: &Block, margin_top: f32, margin_bottom: f32) 
                     .wrap_anywhere()
                     .w_full(),
             ),
+    }
+}
+
+fn render_card_body(shell: &ReaderShell, parent_id: GlossId, def: &GlossDef) -> El {
+    let el = if def.body_spans.is_empty() {
+        text(def.body.as_str())
+    } else {
+        rich(def.body.as_str(), def.body_spans.clone())
+    };
+    let el = el
+        .font(card_body_font())
+        .color(card_body_ink())
+        .wrap()
+        .wrap_anywhere()
+        .w_full();
+    if def.nested_cues.is_empty() {
+        return el;
+    }
+    let mut ranges = Vec::with_capacity(def.nested_cues.len());
+    let mut children = Vec::with_capacity(def.nested_cues.len());
+    for cue in &def.nested_cues {
+        ranges.push(cue.start..cue.end);
+        let child = nested_cue_el(shell, parent_id, cue);
+        children.push((cue.start, cue, child));
+    }
+    let mut el = el.conceal(ranges);
+    for (at, cue, child) in children {
+        let width = gloss::cue_slot_width(
+            &cue.display,
+            CueKind::Citation,
+            14.5,
+            false,
+        );
+        let slot = InlineBox::new(width, gloss::CARD_BODY_LH)
+            .align(InlineAlign::TextCenter);
+        el = el.inline(at, slot, child);
+    }
+    el
+}
+
+fn render_gloss_card(
+    shell: &ReaderShell,
+    id: GlossId,
+    entry: GlossEntry,
+    def: &GlossDef,
+    height_px: f32,
+    margin_mode: bool,
+    column_w: f32,
+) -> Option<El> {
+    if height_px <= 0.25 {
+        return None;
+    }
+    let depth = entry.depth;
+    let depth_steps = (depth as f32).min(2.0);
+    let indent = if margin_mode {
+        gloss::MARGIN_NESTED_INDENT * depth_steps
+    } else {
+        gloss::INTERLINE_NESTED_INDENT * depth_steps
+    };
+    let outer_w = if margin_mode {
+        gloss::MARGIN_CARD_W
+    } else {
+        column_w
+    };
+    let inner_w = (outer_w - indent).max(60.0);
+    let full_px = if margin_mode {
+        if depth == 0 {
+            entry.content_height.to_f32_px()
+        } else {
+            entry.content_height.to_f32_px() + gloss::INTERLINE_PAD_PX
+        }
+    } else {
+        entry.content_height.to_f32_px() + gloss::INTERLINE_PAD_PX
+    };
+    let show_text = height_px + 0.05 >= full_px;
+    let key = if margin_mode {
+        format!("reader:gloss:margin:{}", id.0)
+    } else {
+        format!("reader:gloss:interline:{}", id.0)
+    };
+    let mut inner = col()
+        .key(key)
+        .w(inner_w)
+        .h(height_px)
+        .role("note")
+        .label(def.header.clone());
+    if margin_mode {
+        inner = inner
+            .fill(card_bg())
+            .border(1.0, card_border())
+            .radius(4.0);
+    } else {
+        inner = inner
+            .fill(card_bg())
+            .border_sides([0.0, 0.0, 0.0, 2.0], term_underline())
+            .border_layout()
+            .radius(4.0);
+    }
+    if show_text {
+        inner = if margin_mode {
+            inner.px(gloss::CARD_PAD_X).pt(gloss::CARD_PAD_Y_MARGIN).pb(gloss::CARD_PAD_Y_MARGIN)
+        } else {
+            inner
+                .px(gloss::CARD_PAD_X)
+                .pt(gloss::CARD_PAD_Y_INTERLINE)
+                .pb(gloss::CARD_PAD_Y_INTERLINE + gloss::INTERLINE_PAD_PX)
+        };
+        let close_id = id;
+        let header_label = def.header.clone();
+        let close_btn = row()
+            .key(format!("reader:gloss:close:{}", id.0))
+            .w(18.0)
+            .h(18.0)
+            .items_center()
+            .justify_center()
+            .radius(3.0)
+            .role("button")
+            .label(format!("Close {}", def.header))
+            .hover_fill(hairline())
+            .on_press(move |st: &mut ReaderState, tx: &mut Tx| {
+                st.reader.close_gloss(close_id, tx);
+            })
+            .child(
+                text("×")
+                    .font(close_glyph_font())
+                    .color(secondary_ink()),
+            );
+        let header = row()
+            .w_full()
+            .h(gloss::CARD_HEADER_H)
+            .gap(6.0)
+            .items_center()
+            .justify_between()
+            .child(
+                text(def.header.as_str())
+                    .font(card_header_font())
+                    .text_case(TextCase::Uppercase)
+                    .color(secondary_ink())
+                    .label(header_label),
+            )
+            .child(close_btn);
+        inner = inner.child(header);
+        let body_wrap = col()
+            .w_full()
+            .pt(gloss::CARD_HEADER_GAP)
+            .child(render_card_body(shell, id, def));
+        inner = inner.child(body_wrap);
+        if shell.depth_limit_notice == Some(id) {
+            inner = inner.child(
+                row()
+                    .key(format!("reader:gloss:depth-limit:{}", id.0))
+                    .w_full()
+                    .h(gloss::DEPTH_NOTICE_H)
+                    .items_center()
+                    .child(
+                        text("Depth limit")
+                            .font(top_hint_font())
+                            .color(secondary_ink()),
+                    ),
+            );
+        }
+    }
+    if indent > 0.01 {
+        let mut wrapper = col().w(outer_w).pl(indent);
+        if !margin_mode {
+            wrapper = wrapper
+                .border_sides([0.0, 0.0, 0.0, 1.0], hairline())
+                .border_layout();
+        }
+        Some(wrapper.child(inner))
+    } else {
+        Some(inner)
     }
 }
 
@@ -721,6 +1553,52 @@ fn error_view(error: &LoadError) -> El {
         )
 }
 
+fn append_margin_descendants(
+    shell: &ReaderShell,
+    visible: &[PlacedGloss],
+    parent_id: GlossId,
+    column_w: f32,
+    mut lane: El,
+    cursor: &mut f32,
+) -> El {
+    let mut children: Vec<(u32, GlossId, f32)> = shell
+        .gloss_state
+        .entries()
+        .iter()
+        .filter(|entry| entry.parent == Some(parent_id))
+        .filter_map(|entry| {
+            let placed = visible.iter().find(|p| p.id == entry.id)?;
+            let height_px = match placed.placement {
+                ResolvedPlacement::Interline { height, .. }
+                | ResolvedPlacement::Margin { height, .. } => height.to_f32_px(),
+                _ => return None,
+            };
+            (height_px > 0.25).then_some((entry.id.0, entry.id, height_px))
+        })
+        .collect();
+    children.sort_by_key(|child| child.0);
+    for (_, child_id, height_px) in children {
+        let gap = 8.0_f32;
+        lane = lane.child(el().w_full().h(gap));
+        *cursor += gap;
+        let y = *cursor;
+        let Some(entry) = shell.gloss_state.entry(child_id).copied() else {
+            continue;
+        };
+        let Some(def) = shell.gloss_doc.def(child_id) else {
+            continue;
+        };
+        if let Some(card) =
+            render_gloss_card(shell, child_id, entry, def, height_px, true, column_w)
+        {
+            lane = lane.child(card);
+            *cursor = y + height_px;
+            lane = append_margin_descendants(shell, visible, child_id, column_w, lane, cursor);
+        }
+    }
+    lane
+}
+
 pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
     let shell = &s.reader;
     if let Some(error) = &shell.error {
@@ -728,8 +1606,11 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
     }
 
     let (win_w, win_h) = cx.window_size();
+    shell.view_width.set(win_w);
     let scroll_h = (win_h - TOPBAR_H).max(1.0);
-    let geom = column_geometry(win_w);
+    let geom = reader_column_geometry(win_w);
+    let margin_mode = gloss::is_margin_mode(win_w);
+    let column_w = geom.column_w;
     let metrics = shell.metrics.get();
     let max_scroll = metrics.max_y.max(0.0);
     let viewport_h = if metrics.viewport_h > 0.0 {
@@ -737,10 +1618,15 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
     } else {
         scroll_h
     };
+    let has_open_gloss = shell.has_glosses();
     let progress_text = format!("{}%", progress_percent(shell.scroll_y, max_scroll));
     let progress_w = 44.0;
     let header_gap = 12.0;
-    let title_w = (geom.column_w - header_gap - progress_w).max(80.0);
+    let title_w = if has_open_gloss {
+        (geom.column_w - header_gap - progress_w - header_gap - TOP_HINT_W).max(80.0)
+    } else {
+        (geom.column_w - header_gap - progress_w).max(80.0)
+    };
     let topbar_left = geom.page_pad;
     let topbar_right = (win_w - (geom.page_pad + geom.column_w)).max(0.0);
     let title_tracking = HEADER_FONT_SIZE * HEADER_TRACKING_EM;
@@ -768,6 +1654,46 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
         );
     }
 
+    let progress_row = row()
+        .key("reader:progress")
+        .w(progress_w)
+        .justify_end()
+        .role("status")
+        .label(progress_text.clone())
+        .child(
+            text(progress_text.as_str())
+                .font(header_sans_font(500.0, 16.0))
+                .font_features([(*b"tnum", 1)])
+                .color(secondary_ink()),
+        );
+    let topbar_right_el = if has_open_gloss {
+        let reset_btn = row()
+            .key("reader:topbar:reset")
+            .w(TOP_HINT_W)
+            .h(18.0)
+            .items_center()
+            .justify_end()
+            .radius(3.0)
+            .role("button")
+            .label("Esc · Close")
+            .hover_fill(hairline())
+            .on_press(|st: &mut ReaderState, tx: &mut Tx| {
+                st.reader.close_all_glosses(tx);
+            })
+            .child(
+                text("Esc · Close")
+                    .font(top_hint_font())
+                    .color(secondary_ink()),
+            );
+        row()
+            .gap(header_gap)
+            .items_center()
+            .child(progress_row)
+            .child(reset_btn)
+    } else {
+        progress_row
+    };
+
     let topbar = row()
         .key("reader:topbar")
         .w_full()
@@ -780,24 +1706,33 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
         .fill(paper())
         .border_sides([0.0, 0.0, 1.0, 0.0], hairline())
         .child(title_slot)
-        .child(
-            row()
-                .key("reader:progress")
-                .w(progress_w)
-                .justify_end()
-                .role("status")
-                .label(progress_text.clone())
-                .child(
-                    text(progress_text.as_str())
-                        .font(header_sans_font(500.0, 16.0))
-                        .font_features([(*b"tnum", 1)])
-                        .color(secondary_ink()),
-                ),
-        );
+        .child(topbar_right_el);
+
+    let effective_cfg = gloss_config(margin_mode);
+    let gloss_layout = shell.gloss_state.layout(&shell.gloss_blocks, &effective_cfg);
+    let placed = gloss_layout.placed();
+
+    let mut interlines: Vec<Vec<PlacedGloss>> = vec![Vec::new(); shell.blocks.len()];
+    if !margin_mode {
+        for p in placed {
+            if let ResolvedPlacement::Interline { height, .. } = p.placement
+                && p.anchor_block < interlines.len()
+                && height.0 > 0
+            {
+                interlines[p.anchor_block].push(*p);
+            }
+        }
+        for list in &mut interlines {
+            list.sort_by_key(|p| match p.placement {
+                ResolvedPlacement::Interline { y0, .. } => y0.0,
+                _ => SubPx(0),
+            });
+        }
+    }
 
     let mut column = col()
         .key("reader:column")
-        .w(geom.column_w)
+        .w(column_w)
         .pt(0.0)
         .pb(BOTTOM_PADDING)
         .gap(0.0);
@@ -817,16 +1752,166 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
         } else {
             (top - prev_bottom).max(0.0)
         };
-        let mut block_el = render_block(idx, block, effective_top, bottom);
-        if idx == 0 && shell.leading_h1 {
-            block_el = block_el.on_layout(|st: &mut ReaderState, rect: [f32; 4]| {
+        let mut visible_cards: Vec<PlacedGloss> = interlines
+            .get(idx)
+            .map(|cards| {
+                cards
+                    .iter()
+                    .filter(|p| match p.placement {
+                        ResolvedPlacement::Interline { height, .. } => height.to_f32_px() > 0.25,
+                        _ => false,
+                    })
+                    .copied()
+                    .collect()
+            })
+            .unwrap_or_default();
+        visible_cards.sort_by_key(|p| match p.placement {
+            ResolvedPlacement::Interline { y0, .. } => y0.0,
+            _ => SubPx(0),
+        });
+        let block_mb = if visible_cards.is_empty() {
+            bottom
+        } else {
+            0.0
+        };
+        let mut block_el = render_block(shell, idx, block, effective_top, block_mb);
+        let is_h1 = idx == 0 && shell.leading_h1;
+        block_el = block_el.on_layout(move |st: &mut ReaderState, rect: [f32; 4]| {
+            st.reader.record_block_layout(idx, rect);
+            if is_h1 {
                 st.reader.record_h1_layout(rect);
-            });
-        }
+            }
+        });
         column = column.child(block_el);
+        if !visible_cards.is_empty() {
+            let last = visible_cards.len() - 1;
+            for (ci, placed_card) in visible_cards.iter().enumerate() {
+                let ResolvedPlacement::Interline { height, .. } = placed_card.placement else {
+                    continue;
+                };
+                let height_px = height.to_f32_px();
+                let Some(entry) = shell.gloss_state.entry(placed_card.id).copied() else {
+                    continue;
+                };
+                let Some(def) = shell.gloss_doc.def(placed_card.id) else {
+                    continue;
+                };
+                if let Some(card) = render_gloss_card(
+                    shell,
+                    placed_card.id,
+                    entry,
+                    def,
+                    height_px,
+                    false,
+                    column_w,
+                ) {
+                    let mb = if ci == last { bottom } else { 0.0 };
+                    column = column.child(card.mb(mb));
+                }
+            }
+        }
         prev_bottom = bottom;
     }
-    let content_row = row().w_full().pl(geom.page_pad).child(column);
+
+    let mut margin_lane: Option<El> = None;
+    if margin_mode {
+        let visible: Vec<PlacedGloss> = placed
+            .iter()
+            .copied()
+            .filter(|p| match p.placement {
+                ResolvedPlacement::Margin { height, .. }
+                | ResolvedPlacement::Interline { height, .. } => height.to_f32_px() > 0.25,
+                _ => false,
+            })
+            .collect();
+        if !visible.is_empty() {
+            let mut roots: Vec<(f32, GlossId)> = visible
+                .iter()
+                .filter_map(|p| match p.placement {
+                    ResolvedPlacement::Margin { y0, .. } => {
+                        Some((y0.0.to_f32_px(), p.id))
+                    }
+                    _ => None,
+                })
+                .collect();
+            roots.sort_by(|a, b| {
+                a.0.partial_cmp(&b.0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.1.0.cmp(&b.1.0))
+            });
+            let mut lane = col()
+                .key("reader:margin-lane")
+                .w(gloss::MARGIN_CARD_W)
+                .gap(0.0)
+                .instant_changes()
+                .motion(Spring::NONE);
+            let mut cursor = 0.0_f32;
+            let mut painted = 0usize;
+            for (fluid_y0, root_id) in roots {
+                let min_y = if painted > 0 { cursor + 12.0 } else { 0.0 };
+                let y = fluid_y0.max(min_y);
+                let spacer = y - cursor;
+                if spacer > 0.01 {
+                    lane = lane.child(el().w_full().h(spacer));
+                    cursor = y;
+                }
+                let Some(placed_root) = visible
+                    .iter()
+                    .find(|p| p.id == root_id)
+                    .copied()
+                else {
+                    continue;
+                };
+                let ResolvedPlacement::Margin { height, .. } = placed_root.placement else {
+                    continue;
+                };
+                let height_px = height.to_f32_px();
+                let Some(entry) = shell.gloss_state.entry(root_id).copied() else {
+                    continue;
+                };
+                let Some(def) = shell.gloss_doc.def(root_id) else {
+                    continue;
+                };
+                if let Some(card) = render_gloss_card(
+                    shell,
+                    root_id,
+                    entry,
+                    def,
+                    height_px,
+                    true,
+                    column_w,
+                ) {
+                    lane = lane.child(card);
+                    cursor = y + height_px;
+                    painted += 1;
+                    lane = append_margin_descendants(
+                        shell,
+                        &visible,
+                        root_id,
+                        column_w,
+                        lane,
+                        &mut cursor,
+                    );
+                }
+            }
+            if painted > 0 {
+                margin_lane = Some(lane);
+            }
+        }
+    }
+
+    let mut content_row = row()
+        .w_full()
+        .pl(geom.page_pad)
+        .gap(0.0)
+        .instant_changes()
+        .motion(Spring::NONE)
+        .child(column);
+    if let Some(lane) = margin_lane {
+        content_row = content_row
+            .child(el().w(gloss::MARGIN_GUTTER))
+            .child(lane);
+    }
 
     let metrics_rc = shell.metrics.clone();
     let viewport = col()
@@ -1449,5 +2534,365 @@ mod tests {
         assert_eq!(style.size, 14.5);
         assert_eq!(style.line_height, 22.0);
         assert!(!code_text.text_cut);
+    }
+
+    fn settle(rt: &mut Runtime<ReaderState>, frames: usize) {
+        // `Runtime::new` in these unit tests has no AppSpec poll hook, so drive the reader's
+        // virtual gloss clock explicitly each frame (the real app wires `scenes::poll`).
+        for _ in 0..frames {
+            let t = rt.state.reader.gloss_last_t_sec.unwrap_or(0.0) + 1.0 / 60.0;
+            rt.update(|st, tx| {
+                crate::scenes::poll(st, t, tx);
+            });
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
+    fn press_escape(rt: &mut Runtime<ReaderState>) {
+        rt.update(|st, tx| {
+            let ev = KeyEvent {
+                key: Key::Escape,
+                mods: rune::Mods::default(),
+            };
+            assert!(crate::scenes::on_key(st, &ev, tx), "Esc must be consumed while glosses are open");
+        });
+        rt.frame(1.0 / 60.0);
+    }
+
+    fn element_rect(rt: &Runtime<ReaderState>, key: &str) -> Option<[f32; 4]> {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .map(|e| e.rect)
+    }
+
+    fn block_rects(rt: &Runtime<ReaderState>) -> Vec<(String, [f32; 4])> {
+        let mut rects: Vec<(String, [f32; 4])> = rt
+            .elements()
+            .into_iter()
+            .filter_map(|e| {
+                let key = e.key?;
+                if key.starts_with("reader:block:") {
+                    Some((key, e.rect))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        rects.sort_by(|a, b| a.0.cmp(&b.0));
+        rects
+    }
+
+    fn assert_same_block_rects(before: &[(String, [f32; 4])], after: &[(String, [f32; 4])]) {
+        assert_eq!(before.len(), after.len());
+        for ((ka, ra), (kb, rb)) in before.iter().zip(after.iter()) {
+            assert_eq!(ka, kb);
+            for i in 0..4 {
+                assert!(
+                    (ra[i] - rb[i]).abs() < 0.01,
+                    "block {ka} shifted on axis {i}: {} -> {}",
+                    ra[i],
+                    rb[i]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bundled_gloss_document_has_references_notation_and_prose_cues() {
+        let shell = ReaderShell::bundled();
+        assert_eq!(shell.gloss_doc.reference_count(), 4, "sample must define [1]-[4]");
+        assert_eq!(shell.gloss_doc.term_count(), 3, "sample must define α, θ, span anchor");
+        let ref1 = shell.gloss_doc.def(GlossId(1)).expect("reference [1]");
+        assert_eq!(ref1.header, "REFERENCE [1]");
+        assert!(
+            ref1.nested_cues.iter().any(|c| c.gloss_id == GlossId(2)),
+            "reference [1] must cite [2] to exercise 2nd-degree unraveling: {:?}",
+            ref1.body
+        );
+        let alpha = shell
+            .gloss_doc
+            .def(GlossId(gloss::TERM_GLOSS_BASE))
+            .expect("notation α");
+        assert_eq!(alpha.header, "NOTATION · α");
+        let theta = shell
+            .gloss_doc
+            .def(GlossId(gloss::TERM_GLOSS_BASE + 1))
+            .expect("notation θ");
+        assert_eq!(theta.header, "NOTATION · θ");
+        let anchor = shell
+            .gloss_doc
+            .def(GlossId(gloss::TERM_GLOSS_BASE + 2))
+            .expect("glossary span anchor");
+        assert_eq!(anchor.header, "GLOSSARY · span anchor");
+        let cue1 = shell.gloss_doc.cue_blocks[1]
+            .iter()
+            .find(|c| c.gloss_id == GlossId(1))
+            .expect("block 1 cues [1]");
+        assert_eq!(cue1.kind, CueKind::Citation);
+        assert!(
+            shell.gloss_doc.cue_blocks[2]
+                .iter()
+                .any(|c| c.gloss_id == GlossId(2)),
+            "block 2 cues [2] in a nearby paragraph"
+        );
+        for (idx, block) in shell.blocks.iter().enumerate() {
+            if matches!(block.kind, BlockKind::Code) {
+                assert!(
+                    shell.gloss_doc.cue_blocks[idx].is_empty(),
+                    "code block {idx} must never emit cues"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn measured_height_bridge_tracks_load_and_ignores_mid_scroll() {
+        let mut rt = render_reader(ReaderShell::bundled(), (1280.0, 800.0));
+        settle(&mut rt, 4);
+        let measured: Vec<_> = rt.state.reader.gloss_blocks.clone();
+        assert_eq!(measured.len(), rt.state.reader.blocks.len());
+        assert!((rt.state.reader.measured_width - 1280.0).abs() < 0.01);
+        assert!(measured.iter().all(|b| b.height.0 > 0));
+        assert!(
+            measured.windows(2).all(|w| w[0].y0.0 <= w[1].y0.0),
+            "measured base block spans must be monotonic in BaseY"
+        );
+        rt.wheel_event(WheelEvent::new(0.0, -200.0).at(640.0, 420.0));
+        settle(&mut rt, 3);
+        assert_eq!(
+            rt.state.reader.gloss_blocks, measured,
+            "mid-scroll layout moves must not re-measure or rewrite SubPx heights"
+        );
+    }
+
+    #[test]
+    fn margin_cards_keep_zero_prose_shift_and_esc_restores_baseline() {
+        let mut rt = render_reader(ReaderShell::bundled(), (1280.0, 800.0));
+        settle(&mut rt, 4);
+        assert!(element_rect(&rt, "reader:cue:1:1").is_some(), "inline [1] cue must mount");
+        assert!(element_rect(&rt, "reader:cue:2:2").is_some(), "inline [2] cue must mount");
+        assert!(rt.elements().iter().all(|e| !e.text_cut), "quiet baseline must not cut text");
+        let baseline = block_rects(&rt);
+        assert!(baseline.len() >= 20);
+        assert!(element_rect(&rt, "reader:topbar:reset").is_none());
+
+        rt.click("reader:cue:1:1");
+        settle(&mut rt, 24);
+        let card1 = element_rect(&rt, "reader:gloss:margin:1").expect("margin card [1]");
+        assert!((card1[2] - gloss::MARGIN_CARD_W).abs() < 0.05, "card width {}", card1[2]);
+        assert!(element_rect(&rt, "reader:topbar:reset").is_some(), "reset hint must mount");
+        assert_same_block_rects(&baseline, &block_rects(&rt));
+
+        rt.click("reader:cue:2:2");
+        settle(&mut rt, 24);
+        let card2 = element_rect(&rt, "reader:gloss:margin:2").expect("margin card [2]");
+        assert!(
+            card2[1] >= card1[1] + card1[3] + 12.0 - 0.05,
+            "margin cards must keep >= 12px separation: {card1:?} then {card2:?}"
+        );
+        assert_same_block_rects(&baseline, &block_rects(&rt));
+        assert!(rt.elements().iter().all(|e| !e.text_cut));
+
+        press_escape(&mut rt);
+        settle(&mut rt, 30);
+        assert!(element_rect(&rt, "reader:gloss:margin:1").is_none());
+        assert!(element_rect(&rt, "reader:gloss:margin:2").is_none());
+        assert!(element_rect(&rt, "reader:topbar:reset").is_none());
+        assert_same_block_rects(&baseline, &block_rects(&rt));
+        assert!(rt.state.reader.gloss_state.entries().is_empty());
+    }
+
+    #[test]
+    fn narrow_cue_routes_to_interline_and_keeps_anchor_stationary() {
+        let mut rt = render_reader(ReaderShell::bundled(), (760.0, 800.0));
+        settle(&mut rt, 4);
+        let baseline = block_rects(&rt);
+        let anchor_before = element_rect(&rt, "reader:block:1").expect("anchor block 1");
+        let next_before = element_rect(&rt, "reader:block:2").expect("next block 2");
+
+        rt.click("reader:cue:1:1");
+        settle(&mut rt, 24);
+        assert!(element_rect(&rt, "reader:gloss:margin:1").is_none(), "narrow has no margin lane");
+        let card = element_rect(&rt, "reader:gloss:interline:1").expect("interline card [1]");
+        let anchor_after = element_rect(&rt, "reader:block:1").expect("anchor after");
+        let next_after = element_rect(&rt, "reader:block:2").expect("next after");
+        for i in 0..4 {
+            assert!(
+                (anchor_before[i] - anchor_after[i]).abs() < 0.01,
+                "anchor block shifted on axis {i}: {} -> {}",
+                anchor_before[i],
+                anchor_after[i]
+            );
+        }
+        assert!(
+            (card[1] - (anchor_after[1] + anchor_after[3])).abs() < 0.5,
+            "card top {} must seat beneath anchor bottom {}",
+            card[1],
+            anchor_after[1] + anchor_after[3]
+        );
+        assert!(
+            (next_after[1] - (next_before[1] + card[3])).abs() < 0.5,
+            "next block top {} must shift by card height {} from baseline {}",
+            next_after[1],
+            card[3],
+            next_before[1]
+        );
+        for e in rt.elements() {
+            assert!(
+                e.rect[0] >= -0.05 && e.rect[0] + e.rect[2] <= 760.05,
+                "element {:?} overflows 760px viewport: {:?}",
+                e.key,
+                e.rect
+            );
+        }
+        assert!(rt.elements().iter().all(|e| !e.text_cut));
+
+        press_escape(&mut rt);
+        settle(&mut rt, 30);
+        assert!(element_rect(&rt, "reader:gloss:interline:1").is_none());
+        assert_same_block_rects(&baseline, &block_rects(&rt));
+    }
+
+    #[test]
+    fn nested_citation_unravels_second_degree_and_close_button_works() {
+        let mut rt = render_reader(ReaderShell::bundled(), (1280.0, 800.0));
+        settle(&mut rt, 4);
+        let baseline = block_rects(&rt);
+        rt.click("reader:cue:1:1");
+        settle(&mut rt, 24);
+        let parent = element_rect(&rt, "reader:gloss:margin:1").expect("parent margin card");
+        assert!(element_rect(&rt, "reader:gloss:cue:1:2").is_some(), "nested [2] cue in card");
+        rt.click("reader:gloss:cue:1:2");
+        settle(&mut rt, 24);
+        let child = element_rect(&rt, "reader:gloss:margin:2").expect("unraveled child card");
+        assert!(
+            child[1] >= parent[1] + parent[3] - 0.05,
+            "nested card must render cleanly below parent without overlap: {parent:?} / {child:?}"
+        );
+        assert_same_block_rects(&baseline, &block_rects(&rt));
+
+        press_escape(&mut rt);
+        settle(&mut rt, 30);
+        assert!(element_rect(&rt, "reader:gloss:margin:1").is_none());
+        assert!(element_rect(&rt, "reader:gloss:margin:2").is_none());
+        assert_same_block_rects(&baseline, &block_rects(&rt));
+    }
+
+    #[test]
+    fn responsive_geometry_switches_at_1120_and_keeps_margin_lane_clear() {
+        assert!(!gloss::is_margin_mode(1119.0));
+        assert!(gloss::is_margin_mode(1120.0));
+        assert!(!reader_column_geometry(1119.0).wide);
+        assert!(reader_column_geometry(1120.0).wide);
+        assert!((reader_column_geometry(1120.0).page_pad - 64.0).abs() < 0.01);
+        assert!((reader_column_geometry(1280.0).page_pad - 192.0).abs() < 0.01);
+        assert!((reader_column_geometry(1200.0).page_pad - 128.0).abs() < 0.01);
+        for w in [1120.0, 1121.0, 1150.0, 1200.0, 1280.0, 1400.0, 1920.0] {
+            let g = reader_column_geometry(w);
+            assert!(g.wide);
+            assert!((g.column_w - 660.0).abs() < 0.01);
+            let lhs = g.page_pad
+                + g.column_w
+                + gloss::MARGIN_GUTTER
+                + gloss::MARGIN_CARD_W
+                + gloss::MARGIN_RAIL_CLEARANCE
+                + SCROLLBAR_W;
+            assert!(lhs <= w + 0.001, "margin geometry overflows at {w}: lhs {lhs}");
+        }
+        let narrow = reader_column_geometry(760.0);
+        assert!(!narrow.wide);
+        assert!((narrow.column_w - 660.0).abs() < 0.01);
+        assert!((narrow.page_pad - 50.0).abs() < 0.01);
+        let stress = reader_column_geometry(520.0);
+        assert_eq!(stress.column_w, 456.0);
+        assert!(stress.page_pad + stress.column_w <= 520.0 - SCROLLBAR_W - RAIL_CLEARANCE + 0.01);
+    }
+
+    #[test]
+    fn close_button_arrow_and_topbar_reset_close_glosses_cleanly() {
+        let mut rt = render_reader(ReaderShell::bundled(), (1280.0, 800.0));
+        settle(&mut rt, 4);
+        let baseline = block_rects(&rt);
+        rt.click("reader:cue:1:1");
+        settle(&mut rt, 24);
+        rt.click("reader:gloss:cue:1:2");
+        settle(&mut rt, 24);
+        assert!(element_rect(&rt, "reader:gloss:margin:1").is_some());
+        assert!(element_rect(&rt, "reader:gloss:margin:2").is_some());
+        // The parent's × closes it and the attached 2nd-degree child.
+        rt.click("reader:gloss:close:1");
+        settle(&mut rt, 30);
+        assert!(element_rect(&rt, "reader:gloss:margin:1").is_none());
+        assert!(element_rect(&rt, "reader:gloss:margin:2").is_none());
+        assert!(element_rect(&rt, "reader:topbar:reset").is_none());
+        assert_same_block_rects(&baseline, &block_rects(&rt));
+
+        // Top-bar `Esc · Close` closes every open gloss.
+        rt.click("reader:cue:1:1");
+        settle(&mut rt, 24);
+        rt.click("reader:cue:2:2");
+        settle(&mut rt, 24);
+        assert!(element_rect(&rt, "reader:gloss:margin:1").is_some());
+        assert!(element_rect(&rt, "reader:gloss:margin:2").is_some());
+        rt.click("reader:topbar:reset");
+        settle(&mut rt, 30);
+        assert!(element_rect(&rt, "reader:gloss:margin:1").is_none());
+        assert!(element_rect(&rt, "reader:gloss:margin:2").is_none());
+        assert!(element_rect(&rt, "reader:topbar:reset").is_none());
+        assert_same_block_rects(&baseline, &block_rects(&rt));
+        assert!(rt.state.reader.gloss_state.entries().is_empty());
+    }
+
+    #[test]
+    fn third_degree_unravel_shows_subtle_depth_limit_note() {
+        let mut rt = render_reader(ReaderShell::bundled(), (1280.0, 800.0));
+        settle(&mut rt, 4);
+        rt.click("reader:cue:1:1");
+        settle(&mut rt, 24);
+        rt.click("reader:gloss:cue:1:2");
+        settle(&mut rt, 24);
+        assert!(element_rect(&rt, "reader:gloss:cue:2:3").is_some());
+        rt.click("reader:gloss:cue:2:3");
+        settle(&mut rt, 24);
+        assert!(element_rect(&rt, "reader:gloss:margin:3").is_some(), "depth 2 card opens");
+        assert!(element_rect(&rt, "reader:gloss:cue:3:4").is_some());
+        rt.click("reader:gloss:cue:3:4");
+        settle(&mut rt, 24);
+        assert!(
+            element_rect(&rt, "reader:gloss:margin:4").is_none(),
+            "depth 3 must be rejected by MAX_UNRAVEL_DEPTH"
+        );
+        assert!(
+            element_rect(&rt, "reader:gloss:depth-limit:3").is_some(),
+            "depth-limited parent shows subtle Depth limit note"
+        );
+        press_escape(&mut rt);
+        settle(&mut rt, 30);
+        assert!(rt.elements().iter().all(|e| !e.text_cut));
+    }
+
+    #[test]
+    fn clicking_same_gloss_from_another_paragraph_reanchors() {
+        let mut rt = render_reader(ReaderShell::bundled(), (1280.0, 800.0));
+        settle(&mut rt, 4);
+        rt.click("reader:cue:2:2");
+        settle(&mut rt, 24);
+        let first = element_rect(&rt, "reader:gloss:margin:2").expect("card anchored at block 2");
+        let block4 = element_rect(&rt, "reader:block:4").expect("block 4");
+        rt.click("reader:cue:4:2");
+        settle(&mut rt, 24);
+        let moved = element_rect(&rt, "reader:gloss:margin:2").expect("card re-anchored at block 4");
+        assert!(
+            (moved[1] - block4[1]).abs() < 0.5,
+            "re-anchored card top {} should align with block 4 top {}",
+            moved[1],
+            block4[1]
+        );
+        assert!(moved[1] > first[1]);
+        // Clicking the current anchor again toggles closed.
+        rt.click("reader:cue:4:2");
+        settle(&mut rt, 30);
+        assert!(element_rect(&rt, "reader:gloss:margin:2").is_none());
     }
 }
