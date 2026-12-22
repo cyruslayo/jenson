@@ -48,7 +48,7 @@ pub const DEPTH_NOTICE_H: f32 = 16.0;
 /// fluid-gloss interline breathing pad.
 pub const INTERLINE_PAD_PX: f32 = 8.0;
 /// Virtual-clock open/close duration in milliseconds.
-pub const GLOSS_ANIM_MS: u64 = 220;
+pub const GLOSS_ANIM_MS: u64 = 180;
 /// First gloss id used for defined terms / symbols (citations use their reference number).
 pub const TERM_GLOSS_BASE: u32 = 1000;
 

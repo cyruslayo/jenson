@@ -196,6 +196,10 @@ jobs:
           cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --script verification/out/ui_m2_unravel.script.json --snap verification/out/ui_m2_unravel.png --tree verification/out/ui_m2_unravel.tree.json --at 0.8 --size 1280x800
           Set-Content -Path verification/out/ui_m2_unravel_and_esc.script.json -Encoding utf8 -Value '[{"t":0.05,"type":"click","key":"reader:cue:1:1"},{"t":0.35,"type":"click","key":"reader:gloss:cue:1:2"},{"t":0.75,"type":"key","name":"Escape"}]'
           cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --script verification/out/ui_m2_unravel_and_esc.script.json --snap verification/out/ui_m2_unravel_and_esc.png --tree verification/out/ui_m2_unravel_and_esc.tree.json --at 1.2 --size 1280x800
+          Set-Content -Path verification/out/ui_m2_margin_scrolled.script.json -Encoding utf8 -Value '[{"t":0.05,"type":"click","key":"reader:cue:1:1"},{"t":0.45,"type":"wheel","x":640,"y":420,"dx":0,"dy":-200}]'
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --script verification/out/ui_m2_margin_scrolled.script.json --snap verification/out/ui_m2_margin_scrolled.png --tree verification/out/ui_m2_margin_scrolled.tree.json --at 0.8 --size 1280x800
+          Set-Content -Path verification/out/ui_m2_mid_doc_click.script.json -Encoding utf8 -Value '[{"t":0.05,"type":"wheel","x":640,"y":420,"dx":0,"dy":-2000},{"t":0.35,"type":"click","key":"reader:cue:17:1000"}]'
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --script verification/out/ui_m2_mid_doc_click.script.json --snap verification/out/ui_m2_mid_doc_click.png --tree verification/out/ui_m2_mid_doc_click.tree.json --at 0.9 --size 1280x800
 
           $expected = @(
             "m0_smoke.png", "m0_smoke.json", "scene_fold.png", "scene_fold.json",
@@ -225,7 +229,9 @@ jobs:
             "ui_m2_margin_open.png", "ui_m2_margin_open.tree.json",
             "ui_m2_narrow_interline.png", "ui_m2_narrow_interline.tree.json",
             "ui_m2_unravel.png", "ui_m2_unravel.tree.json",
-            "ui_m2_unravel_and_esc.png", "ui_m2_unravel_and_esc.tree.json"
+            "ui_m2_unravel_and_esc.png", "ui_m2_unravel_and_esc.tree.json",
+            "ui_m2_margin_scrolled.png", "ui_m2_margin_scrolled.tree.json",
+            "ui_m2_mid_doc_click.png", "ui_m2_mid_doc_click.tree.json"
           )
           foreach ($f in $expected) {
             $p = "verification/out/$f"
@@ -651,6 +657,42 @@ jobs:
               if ([Math]::Abs($b.rect[$i] - $r2[$i]) -gt 0.01) { throw "ui_m2_unravel_and_esc baseline block $($b.key) axis ${i} mismatch: $($b.rect[$i]) -> $($r2[$i])" }
             }
           }
+
+          $m2s = Read-Tree "verification/out/ui_m2_margin_scrolled.tree.json"
+          if (@($m2s.warnings).Count -gt 0) { throw "ui_m2_margin_scrolled must have zero warnings" }
+          if (@($m2s.elements | Where-Object { $_.textCut -eq $true }).Count -gt 0) { throw "ui_m2_margin_scrolled must have zero textCut warnings" }
+          if (@($m2s.elements | Where-Object { $_.rect[0] -lt -0.05 -or ($_.rect[0] + $_.rect[2]) -gt 1280.05 }).Count -gt 0) { throw "ui_m2_margin_scrolled has horizontal overflow" }
+          $m2s_card = Find-Rect $m2s "reader:gloss:margin:1"
+          $m2s_anchor = Find-Rect $m2s "reader:block:1"
+          $m2s_quiet_anchor = Find-Rect $m2q "reader:block:1"
+          $m2s_scroll = $m2s_quiet_anchor[1] - $m2s_anchor[1]
+          if ([Math]::Abs($m2s_scroll - 200.0) -gt 0.05) { throw "ui_m2_margin_scrolled expected 200px scroll delta, got $m2s_scroll" }
+          if ([Math]::Abs($m2s_card[1] - $m2s_anchor[1]) -gt 0.05) { throw "ui_m2_margin_scrolled margin card must move 1:1 with anchor block: card $($m2s_card[1]) anchor $($m2s_anchor[1])" }
+          if ([Math]::Abs(($m2s_card[1] - $m2s_quiet_anchor[1]) + 200.0) -gt 0.05) { throw "ui_m2_margin_scrolled card delta must equal -scroll" }
+          if ([Math]::Abs(($m2s_anchor[1] - $m2s_quiet_anchor[1]) + 200.0) -gt 0.05) { throw "ui_m2_margin_scrolled anchor delta must equal -scroll" }
+          $m2s_viewport = $m2s.elements | Where-Object { $_.key -eq "reader:viewport" } | Select-Object -First 1
+          if ($null -eq $m2s_viewport -or $m2s_viewport.clips -ne $true) { throw "ui_m2_margin_scrolled viewport must clip scrolled content strictly below the top bar" }
+          if ([Math]::Abs($m2s_viewport.rect[1] - 40.0) -gt 0.05) { throw "ui_m2_margin_scrolled viewport clip must start at y=40" }
+          $m2s_card_el = $m2s.elements | Where-Object { $_.key -eq "reader:gloss:margin:1" } | Select-Object -First 1
+          if ($null -eq $m2s_card_el -or -not $m2s_card_el.path.StartsWith($m2s_viewport.path + "/")) { throw "ui_m2_margin_scrolled margin card must live inside the clipped scroll viewport" }
+          if ($m2s_card[1] -ge 40.0) { throw "ui_m2_margin_scrolled test expected the scrolled card to cross the y=40 header line" }
+          $m2s_visible_top = [Math]::Max($m2s_card[1], 40.0)
+          if ([Math]::Abs($m2s_visible_top - 40.0) -gt 0.05 -or ($m2s_card[1] + $m2s_card[3]) -le 40.0) { throw "ui_m2_margin_scrolled card must be clipped cleanly at the y=40 hairline" }
+          $m2s_topbar = Find-Rect $m2s "reader:topbar"
+          if ([Math]::Abs($m2s_topbar[1]) -gt 0.05 -or [Math]::Abs($m2s_topbar[3] - 40.0) -gt 0.05) { throw "ui_m2_margin_scrolled topbar must stay 40px tall at y=0 above the clipped card" }
+          if (-not (Has-Key $m2s "reader:topbar:reset")) { throw "ui_m2_margin_scrolled must keep the Esc Close hint while scrolled open" }
+
+          $m2d = Read-Tree "verification/out/ui_m2_mid_doc_click.tree.json"
+          if (@($m2d.warnings).Count -gt 0) { throw "ui_m2_mid_doc_click must have zero warnings" }
+          if (@($m2d.elements | Where-Object { $_.textCut -eq $true }).Count -gt 0) { throw "ui_m2_mid_doc_click must have zero textCut warnings" }
+          if (@($m2d.elements | Where-Object { $_.rect[0] -lt -0.05 -or ($_.rect[0] + $_.rect[2]) -gt 1280.05 }).Count -gt 0) { throw "ui_m2_mid_doc_click has horizontal overflow" }
+          $m2d_card = Find-Rect $m2d "reader:gloss:margin:1000"
+          $m2d_anchor = Find-Rect $m2d "reader:block:17"
+          if ($m2d_anchor[1] -lt 40.0) { throw "ui_m2_mid_doc_click anchor block must be inside the visible viewport" }
+          if ([Math]::Abs($m2d_card[1] - $m2d_anchor[1]) -gt 0.05) { throw "ui_m2_mid_doc_click opened card must align with its visible anchor block: card $($m2d_card[1]) anchor $($m2d_anchor[1])" }
+          if ($m2d_card[1] -lt 39.95 -or ($m2d_card[1] + $m2d_card[3]) -gt 800.05) { throw "ui_m2_mid_doc_click opened margin card must sit inside the visible viewport" }
+          if ($m2d_card[0] -lt -0.05 -or ($m2d_card[0] + $m2d_card[2]) -gt 1244.05) { throw "ui_m2_mid_doc_click opened margin card must stay in the margin lane clear of the rail" }
+          if (-not (Has-Key $m2d "reader:topbar:reset")) { throw "ui_m2_mid_doc_click must show the Esc Close hint" }
 
       - name: Upload headless artifacts
         if: always()
