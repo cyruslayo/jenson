@@ -200,6 +200,12 @@ jobs:
           cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --script verification/out/ui_m2_margin_scrolled.script.json --snap verification/out/ui_m2_margin_scrolled.png --tree verification/out/ui_m2_margin_scrolled.tree.json --at 0.8 --size 1280x800
           Set-Content -Path verification/out/ui_m2_mid_doc_click.script.json -Encoding utf8 -Value '[{"t":0.05,"type":"wheel","x":640,"y":420,"dx":0,"dy":-2000},{"t":0.35,"type":"click","key":"reader:cue:17:1000"}]'
           cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --script verification/out/ui_m2_mid_doc_click.script.json --snap verification/out/ui_m2_mid_doc_click.png --tree verification/out/ui_m2_mid_doc_click.tree.json --at 0.9 --size 1280x800
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --script verification/fixtures/ui_m3_section_folded.script.json --snap verification/out/ui_m3_section_folded.png --tree verification/out/ui_m3_section_folded.tree.json --at 0.9 --size 1280x800
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --script verification/fixtures/ui_m3_spine_hover_peek.script.json --snap verification/out/ui_m3_spine_hover_peek.png --tree verification/out/ui_m3_spine_hover_peek.tree.json --at 1.2 --size 1280x800
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --script verification/fixtures/ui_m3_fold_with_gloss.script.json --snap verification/out/ui_m3_fold_with_gloss.png --tree verification/out/ui_m3_fold_with_gloss.tree.json --at 1.15 --size 1280x800
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --script verification/fixtures/ui_m3_fold_with_gloss.script.json --tree verification/out/ui_m3_fold_with_gloss_unfolded.tree.json --at 2.2 --size 1280x800
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --script verification/fixtures/ui_m3_narrow_fold.script.json --snap verification/out/ui_m3_narrow_fold.png --tree verification/out/ui_m3_narrow_fold.tree.json --at 1.4 --size 1280x800
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --script verification/fixtures/ui_m3_narrow_fold_and_esc.script.json --snap verification/out/ui_m3_narrow_fold_and_esc.png --tree verification/out/ui_m3_narrow_fold_and_esc.tree.json --at 2.2 --size 1280x800
 
           $expected = @(
             "m0_smoke.png", "m0_smoke.json", "scene_fold.png", "scene_fold.json",
@@ -231,7 +237,13 @@ jobs:
             "ui_m2_unravel.png", "ui_m2_unravel.tree.json",
             "ui_m2_unravel_and_esc.png", "ui_m2_unravel_and_esc.tree.json",
             "ui_m2_margin_scrolled.png", "ui_m2_margin_scrolled.tree.json",
-            "ui_m2_mid_doc_click.png", "ui_m2_mid_doc_click.tree.json"
+            "ui_m2_mid_doc_click.png", "ui_m2_mid_doc_click.tree.json",
+            "ui_m3_section_folded.png", "ui_m3_section_folded.tree.json",
+            "ui_m3_spine_hover_peek.png", "ui_m3_spine_hover_peek.tree.json",
+            "ui_m3_fold_with_gloss.png", "ui_m3_fold_with_gloss.tree.json",
+            "ui_m3_fold_with_gloss_unfolded.tree.json",
+            "ui_m3_narrow_fold.png", "ui_m3_narrow_fold.tree.json",
+            "ui_m3_narrow_fold_and_esc.png", "ui_m3_narrow_fold_and_esc.tree.json"
           )
           foreach ($f in $expected) {
             $p = "verification/out/$f"
@@ -693,6 +705,108 @@ jobs:
           if ($m2d_card[1] -lt 39.95 -or ($m2d_card[1] + $m2d_card[3]) -gt 800.05) { throw "ui_m2_mid_doc_click opened margin card must sit inside the visible viewport" }
           if ($m2d_card[0] -lt -0.05 -or ($m2d_card[0] + $m2d_card[2]) -gt 1244.05) { throw "ui_m2_mid_doc_click opened margin card must stay in the margin lane clear of the rail" }
           if (-not (Has-Key $m2d "reader:topbar:reset")) { throw "ui_m2_mid_doc_click must show the Esc Close hint" }
+
+          # --- UI Milestone 3: section folding & reader-pipeline promotion ---
+          $m3q = Read-Tree "verification/out/ui_m2_wide_quiet.tree.json"
+          if (Has-Key-Prefix $m3q "reader:fold:spine:") { throw "ui_m2_wide_quiet must have zero fold spines at rest" }
+          if (Has-Key-Prefix $m3q "reader:fold:peek:") { throw "ui_m2_wide_quiet must have zero fold peek cards at rest" }
+          if (Has-Key $m3q "reader:topbar:unfold-all") { throw "ui_m2_wide_quiet must not mount Unfold All at rest" }
+          $m3qtoggles = @($m3q.elements | Where-Object { $_.key -and $_.key.StartsWith("reader:fold:toggle:") })
+          if ($m3qtoggles.Count -lt 5) { throw "ui_m2_wide_quiet must mount gutter toggle targets for collapsible H2/H3 headings, got $($m3qtoggles.Count)" }
+          foreach ($t in $m3qtoggles) {
+            if ($t.opacity -gt 0.001) { throw "ui_m2_wide_quiet chevron $($t.key) must be invisible at rest (opacity $($t.opacity))" }
+          }
+
+          $m3f = Read-Tree "verification/out/ui_m3_section_folded.tree.json"
+          if (@($m3f.warnings).Count -gt 0) { throw "ui_m3_section_folded must have zero warnings" }
+          if (@($m3f.elements | Where-Object { $_.textCut -eq $true }).Count -gt 0) { throw "ui_m3_section_folded must have zero textCut warnings" }
+          if (@($m3f.elements | Where-Object { $_.rect[0] -lt -0.05 -or ($_.rect[0] + $_.rect[2]) -gt 1280.05 }).Count -gt 0) { throw "ui_m3_section_folded has horizontal overflow" }
+          $m3fcol = Find-Rect $m3f "reader:column"
+          $m3spine = Find-Rect $m3f "reader:fold:spine:0"
+          if ([Math]::Abs($m3spine[0] - $m3fcol[0]) -gt 0.05 -or [Math]::Abs($m3spine[2] - 660.0) -gt 0.05) { throw "ui_m3_section_folded spine must align to the 660px prose measure: $($m3spine -join ',')" }
+          if ([Math]::Abs($m3spine[3] - 64.0) -gt 0.05) { throw "ui_m3_section_folded spine height must settle at 64px, got $($m3spine[3])" }
+          foreach ($k in 3..12) { if (Has-Key $m3f "reader:block:$k") { throw "ui_m3_section_folded block $k must be absorbed into the fold spine" } }
+          $m3q13 = Find-Rect $m3q "reader:block:13"
+          $m3f13 = Find-Rect $m3f "reader:block:13"
+          if ($m3f13[1] -ge $m3q13[1]) { throw "ui_m3_section_folded subsequent H2 must pull upward into view: $($m3q13[1]) -> $($m3f13[1])" }
+          if (($m3spine[1] + $m3spine[3]) -gt ($m3f13[1] + 0.05)) { throw "ui_m3_section_folded spine overlaps the subsequent H2: spine bottom $($m3spine[1] + $m3spine[3]), H2 top $($m3f13[1])" }
+          if (-not (Has-Key $m3f "reader:topbar:unfold-all")) { throw "ui_m3_section_folded must mount the conditional Unfold All action" }
+          if (Has-Key $m3f "reader:topbar:reset") { throw "ui_m3_section_folded must not mount Esc Close without open glosses" }
+          if (Has-Key $m3f "reader:fold:peek:0") { throw "ui_m3_section_folded must not mount a peek card without spine hover" }
+          foreach ($k in 0..2) { $null = Find-Rect $m3f "reader:block:$k" }
+
+          $m3p = Read-Tree "verification/out/ui_m3_spine_hover_peek.tree.json"
+          if (@($m3p.warnings).Count -gt 0) { throw "ui_m3_spine_hover_peek must have zero warnings" }
+          if (@($m3p.elements | Where-Object { $_.textCut -eq $true }).Count -gt 0) { throw "ui_m3_spine_hover_peek must have zero textCut warnings" }
+          if (@($m3p.elements | Where-Object { $_.rect[0] -lt -0.05 -or ($_.rect[0] + $_.rect[2]) -gt 1280.05 }).Count -gt 0) { throw "ui_m3_spine_hover_peek has horizontal overflow" }
+          $m3peek = Find-Rect $m3p "reader:fold:peek:0"
+          if ([Math]::Abs($m3peek[2] - 292.0) -gt 0.05) { throw "ui_m3_spine_hover_peek peek card must be 292px wide, got $($m3peek[2])" }
+          $m3pcol = Find-Rect $m3p "reader:column"
+          if ($m3peek[0] -le ($m3pcol[0] + $m3pcol[2])) { throw "ui_m3_spine_hover_peek peek card must sit in the right margin lane" }
+          if (($m3peek[0] + $m3peek[2]) -gt (1280.0 - 12.0 - 24.0 + 0.05)) { throw "ui_m3_spine_hover_peek peek card must stay clear of the scrollbar rail" }
+          $m3pspine = Find-Rect $m3p "reader:fold:spine:0"
+          if ([Math]::Abs($m3pspine[1] - $m3spine[1]) -gt 0.01 -or [Math]::Abs($m3pspine[3] - $m3spine[3]) -gt 0.01) { throw "ui_m3_spine_hover_peek spine shifted during hover: $($m3spine -join ',') -> $($m3pspine -join ',')" }
+          if ($m3peek[1] -lt ($m3pspine[1] - 0.05) -or $m3peek[1] -gt ($m3pspine[1] + $m3pspine[3] + 0.05)) { throw "ui_m3_spine_hover_peek peek card must align level with the hovered spine" }
+          $m3peekel = $m3p.elements | Where-Object { $_.key -eq "reader:fold:peek:0" } | Select-Object -First 1
+          if ($null -eq $m3peekel -or $m3peekel.label -notmatch "PEEK · 1\. Reading Is Not Passive Reception") { throw "ui_m3_spine_hover_peek peek header label mismatch" }
+          foreach ($b in @($m3f.elements | Where-Object { $_.key -match '^reader:block:\d+$' })) {
+            $r2 = Find-Rect $m3p $b.key
+            for ($i = 0; $i -lt 4; $i++) {
+              if ([Math]::Abs($b.rect[$i] - $r2[$i]) -gt 0.01) { throw "ui_m3_spine_hover_peek Option A peek shifted body block $($b.key) on axis ${i}: $($b.rect[$i]) -> $($r2[$i])" }
+            }
+          }
+
+          $m3g = Read-Tree "verification/out/ui_m3_fold_with_gloss.tree.json"
+          if (@($m3g.warnings).Count -gt 0) { throw "ui_m3_fold_with_gloss must have zero warnings" }
+          if (@($m3g.elements | Where-Object { $_.textCut -eq $true }).Count -gt 0) { throw "ui_m3_fold_with_gloss must have zero textCut warnings" }
+          if (@($m3g.elements | Where-Object { $_.rect[0] -lt -0.05 -or ($_.rect[0] + $_.rect[2]) -gt 1280.05 }).Count -gt 0) { throw "ui_m3_fold_with_gloss has horizontal overflow" }
+          $m3spineG = Find-Rect $m3g "reader:fold:spine:0"
+          $m3midG = Find-Rect $m3g "reader:block:13"
+          if (($m3spineG[1] + $m3spineG[3]) -gt ($m3midG[1] + 0.05)) { throw "ui_m3_fold_with_gloss spine overlaps subsequent H2" }
+          if (Has-Key-Prefix $m3g "reader:gloss:margin:") { throw "ui_m3_fold_with_gloss must suppress margin cards whose anchor is folded" }
+          if (-not (Has-Key $m3g "reader:topbar:reset") -or -not (Has-Key $m3g "reader:topbar:unfold-all")) { throw "ui_m3_fold_with_gloss must show both Unfold All and Esc Close" }
+          $m3badge = $m3g.elements | Where-Object { $_.key -eq "reader:fold:spine:gloss-badge:0" } | Select-Object -First 1
+          if ($null -eq $m3badge) { throw "ui_m3_fold_with_gloss must mount the folded gloss badge" }
+          if ($m3badge.label -ne "1 gloss") { throw "ui_m3_fold_with_gloss badge must report '1 gloss', got '$($m3badge.label)'" }
+          if ($m3badge.rect[1] -lt ($m3spineG[1] - 0.05) -or ($m3badge.rect[1] + $m3badge.rect[3]) -gt ($m3spineG[1] + $m3spineG[3] + 0.05)) { throw "ui_m3_fold_with_gloss gloss badge must sit inside the spine band" }
+
+          $m3u = Read-Tree "verification/out/ui_m3_fold_with_gloss_unfolded.tree.json"
+          if (@($m3u.warnings).Count -gt 0) { throw "ui_m3_fold_with_gloss_unfolded must have zero warnings" }
+          if (@($m3u.elements | Where-Object { $_.textCut -eq $true }).Count -gt 0) { throw "ui_m3_fold_with_gloss_unfolded must have zero textCut warnings" }
+          if (Has-Key-Prefix $m3u "reader:fold:spine:" -or (Has-Key-Prefix $m3u "reader:fold:peek:") -or (Has-Key $m3u "reader:topbar:unfold-all")) { throw "ui_m3_fold_with_gloss_unfolded must remove fold spine and Unfold All" }
+          if (-not (Has-Key $m3u "reader:gloss:margin:2")) { throw "ui_m3_fold_with_gloss_unfolded must restore the open margin gloss" }
+          $m3umargin = Find-Rect $m3u "reader:gloss:margin:2"
+          $m3ub4 = Find-Rect $m3u "reader:block:4"
+          if ([Math]::Abs($m3umargin[2] - 292.0) -gt 0.05 -or [Math]::Abs($m3umargin[1] - $m3ub4[1]) -gt 0.05) { throw "ui_m3_fold_with_gloss_unfolded restored margin card must align with block 4" }
+          foreach ($b in @($m3q.elements | Where-Object { $_.key -match '^reader:block:\d+$' })) {
+            $r2 = Find-Rect $m3u $b.key
+            for ($i = 0; $i -lt 4; $i++) {
+              if ([Math]::Abs($b.rect[$i] - $r2[$i]) -gt 0.01) { throw "ui_m3_fold_with_gloss_unfolded shifted baseline block $($b.key) on axis ${i}" }
+            }
+          }
+
+          $m3n = Read-Tree "verification/out/ui_m3_narrow_fold.tree.json"
+          if (@($m3n.warnings).Count -gt 0) { throw "ui_m3_narrow_fold must have zero warnings" }
+          if (@($m3n.elements | Where-Object { $_.textCut -eq $true }).Count -gt 0) { throw "ui_m3_narrow_fold must have zero textCut warnings" }
+          if (@($m3n.elements | Where-Object { $_.rect[0] -lt -0.05 -or ($_.rect[0] + $_.rect[2]) -gt 760.05 }).Count -gt 0) { throw "ui_m3_narrow_fold has horizontal overflow" }
+          if (Has-Key-Prefix $m3n "reader:fold:peek:") { throw "ui_m3_narrow_fold must not mount the Option A margin peek at narrow width" }
+          if (-not (Has-Key $m3n "reader:topbar:unfold-all")) { throw "ui_m3_narrow_fold must mount Unfold All while folded" }
+          $m3nspine = Find-Rect $m3n "reader:fold:spine:0"
+          if ([Math]::Abs($m3nspine[2] - 660.0) -gt 0.05) { throw "ui_m3_narrow_fold spine must keep the 660px prose measure, got $($m3nspine[2])" }
+          if (@($m3n.elements | Where-Object { $_.key -eq "reader:fold:spine:0" }).Count -ne 1) { throw "ui_m3_narrow_fold expected exactly one fold spine" }
+
+          $m3ne = Read-Tree "verification/out/ui_m3_narrow_fold_and_esc.tree.json"
+          if (@($m3ne.warnings).Count -gt 0) { throw "ui_m3_narrow_fold_and_esc must have zero warnings" }
+          if (@($m3ne.elements | Where-Object { $_.textCut -eq $true }).Count -gt 0) { throw "ui_m3_narrow_fold_and_esc must have zero textCut warnings" }
+          if (@($m3ne.elements | Where-Object { $_.rect[0] -lt -0.05 -or ($_.rect[0] + $_.rect[2]) -gt 760.05 }).Count -gt 0) { throw "ui_m3_narrow_fold_and_esc has horizontal overflow" }
+          if (Has-Key-Prefix $m3ne "reader:fold:spine:" -or (Has-Key-Prefix $m3ne "reader:fold:peek:") -or (Has-Key $m3ne "reader:topbar:unfold-all")) { throw "ui_m3_narrow_fold_and_esc must restore the quiet baseline after Esc" }
+          $m1n = Read-Tree "verification/out/ui_m1_narrow.tree.json"
+          foreach ($b in @($m1n.elements | Where-Object { $_.key -match '^reader:block:\d+$' })) {
+            $r2 = Find-Rect $m3ne $b.key
+            for ($i = 0; $i -lt 4; $i++) {
+              if ([Math]::Abs($b.rect[$i] - $r2[$i]) -gt 0.01) { throw "ui_m3_narrow_fold_and_esc baseline block $($b.key) axis ${i} mismatch: $($b.rect[$i]) -> $($r2[$i])" }
+            }
+          }
 
       - name: Upload headless artifacts
         if: always()

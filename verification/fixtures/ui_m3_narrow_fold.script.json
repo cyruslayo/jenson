@@ -1,0 +1,6 @@
+[
+  {"t":0.05,"type":"resize","dw":-520,"dh":0,"dur":0.05},
+  {"t":0.25,"type":"move","key":"reader:block:3"},
+  {"t":0.40,"type":"click","key":"reader:fold:toggle:3"},
+  {"t":0.95,"type":"move","key":"reader:fold:spine:0"}
+]

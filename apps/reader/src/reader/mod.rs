@@ -7,6 +7,7 @@
 //! driven by the verified `fluid-gloss` fixed-point engine. CI scene labs remain untouched and
 //! continue to run through `--scene smoke|fold|gloss|pipeline|saliency`.
 
+pub mod fold;
 pub mod gloss;
 pub mod markdown;
 pub mod metrics;
@@ -17,17 +18,19 @@ use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use doc_fold::{FoldEntry, FoldSegment, SegmentKind};
 use fluid_gloss::{
     GlossEntry, GlossOp, GlossState, GradientStage, PlacementPreference, UnravelResult,
 };
 use reader_pipeline::{
-    BaseBlockSpan, BaseY, BlockId, FoldConfig, GlossConfig, GlossId, Millis, PipelineConfig,
-    PipelineLayout, PipelineOp, PipelineState, ScreenGlossPlacement, SubPx, WearConfig,
+    BaseBlockSpan, BaseY, BlockId, Bps, ExpandedY, FoldConfig, FoldId, FoldOp, GlossConfig,
+    GlossId, Millis, PipelineConfig, PipelineLayout, PipelineOp, PipelineState,
+    ScreenGlossPlacement, ScreenY, SubPx, WearConfig,
 };
 use rune::{
-    Color, Cx, El, Family, InlineAlign, InlineBox, Key, KeyEvent, Link, LinkPaint, Live, ScrollPos,
-    ScrollSpec, Span, SpanBox, Spring, TextCase, TextStyle, Tx, WheelEvent, col, el, memo, rich,
-    row, text,
+    Anim, Color, Cursor, Cx, El, Family, InlineAlign, InlineBox, Key, KeyEvent, Link, LinkPaint,
+    Live, ScrollPos, ScrollSpec, Span, SpanBox, Spring, TextCase, TextStyle, Tx, WheelEvent, col,
+    el, memo, rich, row, text,
 };
 
 use crate::scenes::{ReaderState, SceneId};
@@ -103,6 +106,26 @@ pub const CUE_LINE_H: f32 = 28.0;
 pub const FOLD_ANIM_MS: u64 = 180;
 /// Collapsed fold-segment height: 12 px breathing above and below a 40 px spine surface.
 pub const FOLD_COLLAPSED_H: f32 = 64.0;
+/// Height of the editorial fold spine surface itself.
+pub const FOLD_SURFACE_H: f32 = 40.0;
+/// Vertical breathing inside a folded segment above and below the spine surface.
+pub const FOLD_SURFACE_BREATH: f32 = 12.0;
+/// Horizontal offset of the quiet heading chevron from the 660 px prose axis.
+pub const FOLD_GUTTER_OFFSET: f32 = 20.0;
+/// Side of the invisible left-gutter chevron hit target.
+pub const FOLD_HIT_SIZE: f32 = 24.0;
+/// Gutter strip added left of a collapsible heading so the heading block rect stays unchanged:
+/// 20 px offset to the chevron centre plus half of the 24 px invisible hit target.
+pub const FOLD_GUTTER_STRIP: f32 = FOLD_GUTTER_OFFSET + FOLD_HIT_SIZE * 0.5;
+/// Width reserved for the conditional `Unfold All` top-bar action.
+pub const UNFOLD_ALL_W: f32 = 68.0;
+/// Option A hover-peek card metrics.
+pub const PEEK_PAD: f32 = 14.0;
+pub const PEEK_BODY_SIZE: f32 = 14.0;
+pub const PEEK_BODY_LH: f32 = 20.0;
+pub const PEEK_HEADER_H: f32 = 16.0;
+pub const PEEK_GAP: f32 = 8.0;
+pub const PEEK_FOOTER_H: f32 = 16.0;
 
 pub fn paper() -> Color {
     Color::srgb(0xF9F7F2)
@@ -155,6 +178,36 @@ pub fn term_underline() -> Color {
 /// Resting hairline underline for clickable notation/glossary terms.
 pub fn term_cue_underline() -> Color {
     Color::srgb(0xC8C0B2)
+}
+/// Muted stone ink of the quiet fold chevron at rest.
+pub fn fold_glyph_ink() -> Color {
+    Color::srgb(0x8C857A)
+}
+/// Warm recessed paper of the editorial fold spine.
+pub fn fold_spine_bg() -> Color {
+    Color::srgb(0xF4F1EA)
+}
+/// Top/bottom hairline rule of the fold spine.
+pub fn fold_spine_border() -> Color {
+    Color::srgb(0xDFD9CC)
+}
+/// Slightly warmed spine surface while hovered.
+pub fn fold_spine_hover_bg() -> Color {
+    Color::srgb(0xEFECE3)
+}
+/// Deepened spine rule while hovered.
+pub fn fold_spine_hover_border() -> Color {
+    Color::srgb(0xC8BFB0)
+}
+/// Option A margin peek card surface, border, and body ink.
+pub fn peek_bg() -> Color {
+    Color::srgb(0xFAF8F3)
+}
+pub fn peek_border() -> Color {
+    Color::srgb(0xD6CFC2)
+}
+pub fn peek_body_ink() -> Color {
+    Color::srgb(0x4A4740)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -570,18 +623,22 @@ pub fn scroll_command_for_key(key: &Key, viewport_h: f32) -> Option<ScrollComman
     }
 }
 
-/// Per-reader counters used by the Layer 1 performance regression test.
+/// Per-reader counters used by the Layer 1 performance regression tests.
 #[derive(Default)]
 pub struct GlossPerf {
     pub view_calls: Cell<u32>,
     pub poll_changed: Cell<u32>,
     pub gloss_steps: Cell<u32>,
     pub gloss_step_ticks: Cell<u32>,
+    pub fold_step_ticks: Cell<u32>,
     pub gloss_layouts: Cell<u32>,
+    pub fold_layouts: Cell<u32>,
+    pub live_syncs: Cell<u32>,
     pub block_layout_cb: Cell<u32>,
     pub measure_commits: Cell<u32>,
     pub block_builds: Cell<u32>,
     pub card_builds: Cell<u32>,
+    pub spine_builds: Cell<u32>,
     pub click_ns: Cell<u64>,
     pub view_ns: Cell<u64>,
 }
@@ -598,11 +655,15 @@ impl GlossPerf {
         self.poll_changed.set(0);
         self.gloss_steps.set(0);
         self.gloss_step_ticks.set(0);
+        self.fold_step_ticks.set(0);
         self.gloss_layouts.set(0);
+        self.fold_layouts.set(0);
+        self.live_syncs.set(0);
         self.block_layout_cb.set(0);
         self.measure_commits.set(0);
         self.block_builds.set(0);
         self.card_builds.set(0);
+        self.spine_builds.set(0);
         self.click_ns.set(0);
         self.view_ns.set(0);
     }
@@ -642,8 +703,58 @@ pub struct ReaderShell {
     pub gloss_live_rect: BTreeMap<u32, Live<[f32; 4]>>,
     /// Hash of the last rendered gloss structure/content-visibility signature.
     pub gloss_last_sig: u64,
-    /// Instrumentation for the Layer 1 performance regression test.
+    /// Collapsible section ranges (`H2`/`H3` with body) extracted at document load.
+    pub sections: Vec<fold::SectionRange>,
+    /// Per-fold live height bindings (`doc-fold` segment `screen_h` in px), animated by the
+    /// virtual clock on every tick without rebuilding the Rune view.
+    pub fold_live_height: BTreeMap<u32, Live<f32>>,
+    /// Fold id currently hovered for the Option A zero-shift margin peek.
+    pub hovered_spine: Option<u32>,
+    /// Collapsible heading index whose left-gutter toggle is directly hovered.
+    pub hovered_toggle: Option<usize>,
+    /// Whether the conditional top-bar `Unfold All` action is directly hovered.
+    pub hovered_unfold_all: bool,
+    /// Structural fold signature used to detect folds pruned after an unfold animation.
+    pub fold_last_sig: u64,
+    /// Instrumentation for the Layer 1 performance regression tests.
     pub perf: GlossPerf,
+}
+
+fn fold_structure_signature(folds: &[FoldEntry]) -> u64 {
+    let mut sig: u64 = 0xcbf2_9ce4_8422_2325;
+    for fold in folds {
+        let value = u64::from(fold.id.0)
+            | ((fold.start_block as u64) << 32)
+            | ((fold.end_block as u64) << 48);
+        sig = mix_sig(sig, value);
+    }
+    sig
+}
+
+/// Effective top margin (after adjacent-margin collapsing) and bottom margin for every block in
+/// document order. Used by both the folded and unfolded flow so block rects stay identical.
+fn block_margin_sequence(blocks: &[Block]) -> Vec<(f32, f32)> {
+    let mut out = Vec::with_capacity(blocks.len());
+    let mut prev_bottom = 0.0_f32;
+    for (idx, block) in blocks.iter().enumerate() {
+        let (top, mut bottom) = block_margins(&block.kind);
+        if matches!(&block.kind, BlockKind::ListItem { .. })
+            && !matches!(
+                blocks.get(idx + 1).map(|next| &next.kind),
+                Some(BlockKind::ListItem { .. })
+            )
+        {
+            bottom = 14.0;
+        }
+        let effective_top = if idx == 0 {
+            top.max(TOP_BREATHING)
+        } else {
+            (top - prev_bottom).max(0.0)
+        };
+        out.push((effective_top, bottom));
+        prev_bottom = bottom;
+    }
+    out
 }
 
 /// Whether the uppercase running title should be shown for the current scroll state.
@@ -701,6 +812,12 @@ impl ReaderShell {
             gloss_live_height: BTreeMap::new(),
             gloss_live_rect: BTreeMap::new(),
             gloss_last_sig: 0,
+            sections: Vec::new(),
+            fold_live_height: BTreeMap::new(),
+            hovered_spine: None,
+            hovered_toggle: None,
+            hovered_unfold_all: false,
+            fold_last_sig: fold_structure_signature(&[]),
             perf: GlossPerf::default(),
         }
     }
@@ -746,6 +863,8 @@ impl ReaderShell {
             .unwrap_or_else(|| Self::fallback_title(name));
         let leading_h1 = matches!(blocks.first().map(|b| &b.kind), Some(BlockKind::Heading(1)));
         let pipeline = PipelineState::new(blocks.len(), WearConfig::default());
+        let sections = fold::extract_section_ranges(&blocks);
+        let fold_last_sig = fold_structure_signature(pipeline.fold_state().folds());
         Self {
             blocks,
             title,
@@ -769,6 +888,12 @@ impl ReaderShell {
             gloss_live_height,
             gloss_live_rect,
             gloss_last_sig: 0,
+            sections,
+            fold_live_height: BTreeMap::new(),
+            hovered_spine: None,
+            hovered_toggle: None,
+            hovered_unfold_all: false,
+            fold_last_sig,
             perf: GlossPerf::default(),
         }
     }
@@ -877,10 +1002,9 @@ impl ReaderShell {
         }
     }
 
-    /// Applies `fluid-gloss`'s anchor-preserving `scroll_delta` when it is non-zero (interline
-    /// expansions anchored above the viewport). Normal anchor-block openings yield `SubPx(0)`
-    /// because the card is seated directly beneath its stationary anchor paragraph.
-    fn apply_gloss_scroll_delta(&mut self, delta: SubPx, tx: &mut Tx) {
+    /// Applies `reader-pipeline`'s anchor-preserving `scroll_delta` when it is non-zero, keeping
+    /// the stationary anchor block stable across gloss and fold commits.
+    fn apply_pipeline_scroll_delta(&mut self, delta: SubPx, tx: &mut Tx) {
         let px = delta.to_f32_px();
         if !px.is_finite() || px.abs() < 0.01 {
             return;
@@ -909,17 +1033,44 @@ impl ReaderShell {
             .any(|entry| entry.current_bps.0 > 0 || entry.target_bps.0 > 0)
     }
 
-    /// Publishes the composed `reader-pipeline` layout into the per-gloss `Live` bindings.
-    /// Called on every virtual-clock tick so animated card heights and ScreenY rects update in
-    /// place without rebuilding the Rune view.
-    fn sync_gloss_live_values(&self) {
-        if self.pipeline.gloss_state().entries().is_empty() || self.gloss_blocks.is_empty() {
+    /// Publishes the composed `reader-pipeline` layout into the Live bindings: per-fold spine
+    /// heights (`Live<f32>`) and per-gloss heights/rects (`Live<f32>` / `Live<[f32; 4]>`).
+    /// Called on every virtual-clock tick so fold collapse/expand, ScreenY card positions, and
+    /// gloss animations update in place without rebuilding the Rune view.
+    fn sync_pipeline_live_values(&mut self) {
+        if self.gloss_blocks.is_empty() {
             return;
         }
         let win_w = self.current_gloss_width();
         let margin_mode = gloss::is_margin_mode(win_w);
         let cfg = pipeline_config(margin_mode);
+        self.perf
+            .fold_layouts
+            .set(self.perf.fold_layouts.get() + 1);
+        self.perf
+            .live_syncs
+            .set(self.perf.live_syncs.get() + 1);
         let layout = self.pipeline.layout(&self.gloss_blocks, &cfg);
+
+        let mut active_folds: Vec<u32> = Vec::new();
+        for seg in layout.fold_layout().segments() {
+            if let SegmentKind::Fold { id, .. } = seg.kind {
+                active_folds.push(id.0);
+                let px = seg.screen_h.to_f32_px();
+                if let Some(live) = self.fold_live_height.get(&id.0) {
+                    if (live.get() - px).abs() > 0.01 {
+                        live.set(px);
+                    }
+                } else {
+                    self.fold_live_height.insert(id.0, Live::new(px));
+                }
+            }
+        }
+        self.fold_live_height.retain(|id, _| active_folds.contains(id));
+
+        if self.pipeline.gloss_state().entries().is_empty() {
+            return;
+        }
         if margin_mode {
             for slot in margin_card_slots(self, &layout) {
                 if let Some(live) = self.gloss_live_rect.get(&slot.id.0) {
@@ -968,7 +1119,7 @@ impl ReaderShell {
             PipelineOp::Gloss(op),
             None,
         );
-        self.sync_gloss_live_values();
+        self.sync_pipeline_live_values();
         true
     }
 
@@ -1002,7 +1153,7 @@ impl ReaderShell {
             }
         }
         if changed {
-            self.sync_gloss_live_values();
+            self.sync_pipeline_live_values();
         }
         changed
     }
@@ -1050,7 +1201,7 @@ impl ReaderShell {
                 PipelineOp::Gloss(GlossOp::Close(gloss_id)),
                 None,
             );
-            self.sync_gloss_live_values();
+            self.sync_pipeline_live_values();
             tx.instant();
             return;
         }
@@ -1070,8 +1221,8 @@ impl ReaderShell {
             Some(BlockId(block_idx as u32)),
         );
         if result.gloss_result == Some(UnravelResult::Applied) {
-            self.sync_gloss_live_values();
-            self.apply_gloss_scroll_delta(result.scroll_delta, tx);
+            self.sync_pipeline_live_values();
+            self.apply_pipeline_scroll_delta(result.scroll_delta, tx);
             tx.instant();
         }
         self.perf.record_click(click_t0);
@@ -1143,8 +1294,8 @@ impl ReaderShell {
                 tx.instant();
             }
             Some(UnravelResult::Applied) => {
-                self.sync_gloss_live_values();
-                self.apply_gloss_scroll_delta(result.scroll_delta, tx);
+                self.sync_pipeline_live_values();
+                self.apply_pipeline_scroll_delta(result.scroll_delta, tx);
                 tx.instant();
             }
             _ => {}
@@ -1164,7 +1315,7 @@ impl ReaderShell {
                 PipelineOp::Gloss(GlossOp::Close(gloss_id)),
                 None,
             );
-            self.sync_gloss_live_values();
+            self.sync_pipeline_live_values();
             tx.instant();
         }
     }
@@ -1183,19 +1334,188 @@ impl ReaderShell {
             PipelineOp::Gloss(GlossOp::CloseAll),
             None,
         );
-        self.sync_gloss_live_values();
+        self.sync_pipeline_live_values();
         tx.instant();
     }
 
-    pub fn sync_metrics(&mut self) -> bool {
-        let next = self.metrics.get();
-        if next != self.last_metrics {
-            self.last_metrics = next;
-            self.scroll_y = clamp_scroll(next.offset_y, next.max_y);
-            true
-        } else {
-            false
+    /// True while any section fold is active (animating collapsed, collapsed, or unfolding).
+    pub fn has_active_folds(&self) -> bool {
+        !self.pipeline.fold_state().folds().is_empty()
+    }
+
+    fn current_pipeline_config(&self) -> PipelineConfig {
+        pipeline_config(gloss::is_margin_mode(self.current_gloss_width()))
+    }
+
+    fn fold_entry(&self, fold_id: FoldId) -> Option<FoldEntry> {
+        self.pipeline
+            .fold_state()
+            .folds()
+            .iter()
+            .copied()
+            .find(|fold| fold.id == fold_id)
+    }
+
+    fn note_fold_structure(&mut self) {
+        if let Some(hovered) = self.hovered_spine
+            && !self
+                .pipeline
+                .fold_state()
+                .folds()
+                .iter()
+                .any(|fold| fold.id.0 == hovered)
+        {
+            self.hovered_spine = None;
         }
+        if let Some(toggle) = self.hovered_toggle
+            && fold::section_for_heading(&self.sections, toggle).is_none()
+        {
+            self.hovered_toggle = None;
+        }
+        self.fold_last_sig = fold_structure_signature(self.pipeline.fold_state().folds());
+    }
+
+    /// Collapses the section anchored at collapsible heading `heading_idx` into an editorial fold
+    /// spine (or unfolds it again when already folded). The folded range includes the heading
+    /// block so the spine carries the section title.
+    pub fn toggle_section_fold(&mut self, heading_idx: usize, tx: &mut Tx) {
+        let Some(section) = fold::section_for_heading(&self.sections, heading_idx) else {
+            return;
+        };
+        if self.gloss_blocks.len() != self.blocks.len() {
+            return;
+        }
+        // Already folded (normally hidden, but keep the toggle idempotent).
+        if let Some(fold) = self
+            .pipeline
+            .fold_state()
+            .folds()
+            .iter()
+            .copied()
+            .find(|fold| fold.start_block <= heading_idx && heading_idx <= fold.end_block)
+        {
+            if fold.target_bps.0 > 0 {
+                self.unfold_fold(fold.id, tx);
+            }
+            return;
+        }
+        let cfg = self.current_pipeline_config();
+        let op = PipelineOp::Fold(FoldOp::CollapseRange {
+            start: heading_idx,
+            end: section.fold_end_inclusive(),
+            target_bps: Bps(10_000),
+        });
+        let result = self.pipeline.commit(
+            &self.gloss_blocks,
+            &cfg,
+            op,
+            Some(BlockId(heading_idx as u32)),
+        );
+        self.hovered_toggle = None;
+        self.hovered_spine = None;
+        self.sync_pipeline_live_values();
+        self.apply_pipeline_scroll_delta(result.scroll_delta, tx);
+        self.note_fold_structure();
+        tx.instant();
+    }
+
+    /// Unfolds one fold spine; blocks return after the virtual-clock expand completes.
+    pub fn unfold_fold(&mut self, fold_id: FoldId, tx: &mut Tx) {
+        let Some(fold) = self.fold_entry(fold_id) else {
+            return;
+        };
+        if fold.target_bps.0 == 0 {
+            return;
+        }
+        let cfg = self.current_pipeline_config();
+        let result = self.pipeline.commit(
+            &self.gloss_blocks,
+            &cfg,
+            PipelineOp::Fold(FoldOp::Unfold(fold_id)),
+            Some(BlockId(fold.start_block as u32)),
+        );
+        self.hovered_spine = None;
+        self.hovered_toggle = None;
+        self.sync_pipeline_live_values();
+        self.apply_pipeline_scroll_delta(result.scroll_delta, tx);
+        self.note_fold_structure();
+        tx.instant();
+    }
+
+    /// Top-bar `Unfold All` / layered `Esc`: unfolds every folded section, anchoring the first
+    /// visible focused block through `reader-pipeline`'s `scroll_delta`.
+    pub fn unfold_all_folds(&mut self, tx: &mut Tx) {
+        if self.pipeline.fold_state().folds().is_empty() {
+            return;
+        }
+        let cfg = self.current_pipeline_config();
+        let anchor_idx = self.visible_anchor_block(&cfg);
+        let result = self.pipeline.commit(
+            &self.gloss_blocks,
+            &cfg,
+            PipelineOp::Fold(FoldOp::UnfoldAllAndFocus(anchor_idx)),
+            Some(BlockId(anchor_idx as u32)),
+        );
+        self.hovered_spine = None;
+        self.hovered_toggle = None;
+        self.hovered_unfold_all = false;
+        self.sync_pipeline_live_values();
+        self.apply_pipeline_scroll_delta(result.scroll_delta, tx);
+        self.note_fold_structure();
+        tx.instant();
+    }
+
+    /// First block in a Focus segment still visible at (or below) the viewport's top edge.
+    fn visible_anchor_block(&self, cfg: &PipelineConfig) -> usize {
+        if self.gloss_blocks.is_empty() {
+            return 0;
+        }
+        let layout = self.pipeline.layout(&self.gloss_blocks, cfg);
+        let origin = self
+            .gloss_blocks
+            .first()
+            .map(|b| b.y0.0.to_f32_px())
+            .unwrap_or(0.0);
+        let vp_top = self.scroll_y.max(0.0);
+        let expanded = layout.gloss_layout().expanded_blocks();
+        let fold_layout = layout.fold_layout();
+        for seg in fold_layout.segments() {
+            let SegmentKind::Focus {
+                start_block,
+                end_block,
+            } = seg.kind
+            else {
+                continue;
+            };
+            let mut k = start_block;
+            while k <= end_block {
+                if let Some(block) = expanded.get(k) {
+                    let top = origin + fold_layout.expanded_to_screen(block.y0).0.to_f32_px();
+                    let h = block.height.to_f32_px();
+                    if top + h > vp_top + 0.5 {
+                        return k;
+                    }
+                }
+                k += 1;
+            }
+        }
+        0
+    }
+
+    fn sync_metrics_with_animation(&mut self, animation_in_flight: bool) -> bool {
+        let next = self.metrics.get();
+        if next == self.last_metrics {
+            return false;
+        }
+        let prev = self.last_metrics;
+        self.last_metrics = next;
+        self.scroll_y = clamp_scroll(next.offset_y, next.max_y);
+        if animation_in_flight && (next.offset_y - prev.offset_y).abs() <= 0.01 {
+            // Tier 1 virtual-clock animations resize fold/card Live heights every tick; do not
+            // rebuild the view per tick just because the scroll extent changed.
+            return false;
+        }
+        true
     }
 
     fn apply_scroll(&mut self, target: f32, tx: &mut Tx) {
@@ -1221,7 +1541,23 @@ pub fn init_app() -> ReaderState {
 }
 
 pub fn poll(s: &mut ReaderState, t_sec: f64, tx: &mut Tx) -> bool {
-    let mut changed = s.reader.sync_metrics();
+    let was_animating = s
+        .reader
+        .pipeline
+        .gloss_state()
+        .entries()
+        .iter()
+        .any(|entry| entry.is_animating());
+    let fold_was_animating = s
+        .reader
+        .pipeline
+        .fold_state()
+        .folds()
+        .iter()
+        .any(|fold| fold.is_animating());
+    let was_any_animating =
+        was_animating || fold_was_animating || s.reader.pipeline.wear_is_animating();
+    let mut changed = s.reader.sync_metrics_with_animation(was_any_animating);
     if s.reader.measure_sync_pending {
         s.reader.measure_sync_pending = false;
         changed = true;
@@ -1241,23 +1577,35 @@ pub fn poll(s: &mut ReaderState, t_sec: f64, tx: &mut Tx) -> bool {
         Some(p) if t_sec > p => (((t_sec - p) * 1000.0).round().max(0.0) as u64).max(1),
         _ => 0,
     };
-    let was_animating = s
-        .reader
-        .pipeline
-        .gloss_state()
-        .entries()
-        .iter()
-        .any(|entry| entry.is_animating());
     s.reader.perf.gloss_steps.set(s.reader.perf.gloss_steps.get() + 1);
     let animating = s.reader.pipeline.step(Millis(dt_ms));
-    if was_animating || animating {
+    let fold_animating = s
+        .reader
+        .pipeline
+        .fold_state()
+        .folds()
+        .iter()
+        .any(|fold| fold.is_animating());
+    if fold_was_animating || fold_animating {
+        s.reader
+            .perf
+            .fold_step_ticks
+            .set(s.reader.perf.fold_step_ticks.get() + 1);
+    }
+    if was_any_animating || animating || fold_animating {
         s.reader.perf.gloss_step_ticks.set(s.reader.perf.gloss_step_ticks.get() + 1);
-        // Animate in place: update the Live card heights/rects; only request a view commit if the
-        // rendered card structure or content-visibility signature actually changed.
-        s.reader.sync_gloss_live_values();
-        if animating {
+        // Animate in place: publish reader-pipeline's fold heights and ScreenY card rects to
+        // Rune Live bindings; only request a view commit when a structure/content signature
+        // actually changes (never per tick).
+        s.reader.sync_pipeline_live_values();
+        if animating || fold_animating {
             tx.wake_after(Duration::ZERO);
         }
+    }
+    if was_any_animating && !animating && !fold_animating {
+        // One settle commit refreshes the progress folio and scroll thumb after a virtual-clock
+        // animation finishes (per-tick metric shifts stayed live-only).
+        changed = true;
     }
     let sig = gloss_render_signature(
         s.reader.pipeline.gloss_state(),
@@ -1265,6 +1613,22 @@ pub fn poll(s: &mut ReaderState, t_sec: f64, tx: &mut Tx) -> bool {
     );
     if sig != s.reader.gloss_last_sig {
         s.reader.gloss_last_sig = sig;
+        changed = true;
+    }
+    let fold_sig = fold_structure_signature(s.reader.pipeline.fold_state().folds());
+    if fold_sig != s.reader.fold_last_sig {
+        s.reader.fold_last_sig = fold_sig;
+        if let Some(hovered) = s.reader.hovered_spine
+            && !s
+                .reader
+                .pipeline
+                .fold_state()
+                .folds()
+                .iter()
+                .any(|fold| fold.id.0 == hovered)
+        {
+            s.reader.hovered_spine = None;
+        }
         changed = true;
     }
     if changed {
@@ -1275,8 +1639,14 @@ pub fn poll(s: &mut ReaderState, t_sec: f64, tx: &mut Tx) -> bool {
 
 pub fn on_key(s: &mut ReaderState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if matches!(ev.key, Key::Escape) {
+        // Layered Esc unwind: open glosses close first (folded reading workspace is preserved);
+        // once zero glosses are open, Esc unfolds all folded sections back to the quiet baseline.
         if s.reader.has_glosses() || !s.reader.pipeline.gloss_state().entries().is_empty() {
             s.reader.close_all_glosses(tx);
+            return true;
+        }
+        if s.reader.has_active_folds() {
+            s.reader.unfold_all_folds(tx);
             return true;
         }
         return false;
@@ -1885,6 +2255,327 @@ fn render_gloss_card(
     }
 }
 
+fn fold_meta_font() -> TextStyle {
+    TextStyle::new(11.5, 500.0)
+        .family(Family::Named(HEADER_SANS_FAMILY))
+        .lh(16.0)
+}
+
+/// Quiet section-heading affordance: a hover-revealed left-gutter chevron beside a collapsible
+/// H2/H3 heading. The outer wrapper extends 32 px into the left gutter (with matching left
+/// padding) so the keyed heading block keeps its exact Milestone 2 rect and text measure.
+fn with_fold_affordance(
+    shell: &ReaderShell,
+    idx: usize,
+    margin_top: f32,
+    block_el: El,
+) -> El {
+    let title = shell
+        .blocks
+        .get(idx)
+        .map(|b| b.label.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| "section".to_string());
+    let hovered = shell.hovered_toggle == Some(idx);
+    let glyph_color = if hovered { accent_ink() } else { fold_glyph_ink() };
+    // Invisible left-gutter hover bridge keeps the heading hover group lit continuously while
+    // the pointer travels from the heading text to the overhanging chevron target.
+    let hover_strip = el()
+        .key(format!("reader:fold:hover-strip:{idx}"))
+        .pin(
+            Some(-FOLD_GUTTER_STRIP),
+            Some(0.0),
+            None,
+            Some(0.0),
+        )
+        .w(FOLD_GUTTER_STRIP)
+        .hit();
+    let toggle = el()
+        .key(format!("reader:fold:toggle:{idx}"))
+        .absolute(
+            -FOLD_GUTTER_STRIP,
+            margin_top + (28.0 - FOLD_HIT_SIZE) * 0.5,
+        )
+        .w(FOLD_HIT_SIZE)
+        .h(FOLD_HIT_SIZE)
+        .items_center()
+        .justify_center()
+        .cursor(Cursor::Pointer)
+        .role("button")
+        .label(format!("Fold section {title}"))
+        .group_opacity(0.0, 1.0)
+        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+        .on_press(move |st: &mut ReaderState, tx: &mut Tx| {
+            st.reader.toggle_section_fold(idx, tx);
+        })
+        .on_hover_change(move |st: &mut ReaderState, inside: bool, tx: &mut Tx| {
+            let current = st.reader.hovered_toggle;
+            let next = if inside {
+                Some(idx)
+            } else if current == Some(idx) {
+                None
+            } else {
+                current
+            };
+            if next != current {
+                st.reader.hovered_toggle = next;
+                tx.instant();
+            }
+        })
+        .child(
+            text("›")
+                .font(serif_font(18.0, 500.0, 24.0))
+                .color(glyph_color)
+                .rotate(std::f32::consts::FRAC_PI_2),
+        );
+    col()
+        .key(format!("reader:fold:zone:{idx}"))
+        .w_full()
+        .gap(0.0)
+        .hover_group()
+        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+        .child(block_el)
+        .child(hover_strip)
+        .child(toggle)
+}
+
+/// Editorial fold spine for a collapsed section: a calm warm recessed band aligned to the 660 px
+/// prose measure, with its height bound to the `Live<f32>` published from `PipelineState`.
+fn render_fold_spine(
+    shell: &ReaderShell,
+    seg: &FoldSegment,
+    folded_gloss_count: u32,
+    margin_top: f32,
+    live: Option<&Live<f32>>,
+) -> El {
+    let SegmentKind::Fold {
+        id,
+        start_block,
+        end_block,
+        ..
+    } = seg.kind
+    else {
+        return el();
+    };
+    let screen_h = seg.screen_h;
+    shell
+        .perf
+        .spine_builds
+        .set(shell.perf.spine_builds.get() + 1);
+    let title = shell
+        .blocks
+        .get(start_block)
+        .map(|b| b.label.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| "Section".to_string());
+    let block_count = fold::section_for_heading(&shell.sections, start_block)
+        .map(|section| section.block_count())
+        .unwrap_or_else(|| end_block.saturating_sub(start_block).saturating_add(1));
+    let initial_h = live
+        .map(|l| l.get())
+        .unwrap_or_else(|| screen_h.to_f32_px())
+        .max(0.0);
+
+    let indicator = text("›")
+        .font(serif_font(17.0, 500.0, 20.0))
+        .color(fold_glyph_ink());
+    let title_el = text(title.as_str())
+        .font(serif_font(15.0, 500.0, 20.0))
+        .color(card_body_ink())
+        .truncate();
+    let left = row()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(10.0)
+        .items_center()
+        .child(indicator)
+        .child(title_el);
+
+    let blocks_label = if block_count == 1 {
+        "1 block".to_string()
+    } else {
+        format!("{block_count} blocks")
+    };
+    let mut right = row()
+        .gap(4.0)
+        .items_center()
+        .child(
+            text(blocks_label.as_str())
+                .font(fold_meta_font())
+                .font_features([(*b"tnum", 1)])
+                .color(secondary_ink()),
+        );
+    if folded_gloss_count > 0 {
+        let gloss_label = if folded_gloss_count == 1 {
+            "1 gloss".to_string()
+        } else {
+            format!("{folded_gloss_count} glosses")
+        };
+        right = right
+            .child(
+                text(" · ")
+                    .font(fold_meta_font())
+                    .color(secondary_ink()),
+            )
+            .child(
+                text(gloss_label.as_str())
+                    .key(format!("reader:fold:spine:gloss-badge:{}", id.0))
+                    .font(fold_meta_font())
+                    .font_features([(*b"tnum", 1)])
+                    .color(secondary_ink())
+                    .role("status")
+                    .label(gloss_label),
+            );
+    }
+
+    let surface = row()
+        .w_full()
+        .h(FOLD_SURFACE_H)
+        .px(14.0)
+        .items_center()
+        .justify_between()
+        .gap(12.0)
+        .fill(fold_spine_bg())
+        .border_sides([1.0, 0.0, 1.0, 0.0], fold_spine_border())
+        .border_layout()
+        .radius(4.0)
+        .group_fill(fold_spine_hover_bg())
+        .group_border(fold_spine_hover_border())
+        .child(left)
+        .child(right);
+
+    let spine_label = format!("Unfold section {title}");
+    let mut spine = col()
+        .key(format!("reader:fold:spine:{}", id.0))
+        .w_full()
+        .h(initial_h)
+        .pt(FOLD_SURFACE_BREATH)
+        .gap(0.0)
+        .clip_soft(0.0)
+        .instant_changes()
+        .motion(Spring::NONE)
+        .hover_group()
+        .hover_motion(Anim::INSTANT, Anim::INSTANT)
+        .cursor(Cursor::Pointer)
+        .role("button")
+        .label(spine_label)
+        .on_press(move |st: &mut ReaderState, tx: &mut Tx| {
+            st.reader.unfold_fold(id, tx);
+        })
+        .on_hover_change(move |st: &mut ReaderState, inside: bool, tx: &mut Tx| {
+            let current = st.reader.hovered_spine;
+            let next = if inside {
+                Some(id.0)
+            } else if current == Some(id.0) {
+                None
+            } else {
+                current
+            };
+            if next != current {
+                st.reader.hovered_spine = next;
+                tx.instant();
+            }
+        })
+        .child(surface);
+    if margin_top > 0.5 {
+        spine = spine.mt(margin_top);
+    }
+    if let Some(live) = live {
+        spine = spine.live_height(live);
+    }
+    spine
+}
+
+/// Option A zero-shift hover peek card: read-only preview of the folded section placed out of
+/// flow in the right margin lane, aligned level with the hovered fold spine.
+fn render_fold_peek(shell: &ReaderShell, id: FoldId, peek_y: f32) -> El {
+    let fold = shell
+        .pipeline
+        .fold_state()
+        .folds()
+        .iter()
+        .copied()
+        .find(|fold| fold.id == id);
+    let range = fold.and_then(|fold| fold::section_for_heading(&shell.sections, fold.start_block));
+    let heading_idx = range
+        .map(|r| r.heading_index)
+        .or_else(|| fold.map(|f| f.start_block))
+        .unwrap_or(0);
+    let title = shell
+        .blocks
+        .get(heading_idx)
+        .map(|b| b.label.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| "Section".to_string());
+    let inner_w = gloss::MARGIN_CARD_W - 2.0 * PEEK_PAD;
+    let (body, lines) = match range {
+        Some(section) => fold::peek_excerpt(
+            &shell.blocks,
+            &section,
+            PEEK_BODY_SIZE,
+            inner_w,
+            3,
+        ),
+        None => (String::new(), 0),
+    };
+    let lines = lines.max(1);
+    let card_h = 2.0 * PEEK_PAD
+        + PEEK_HEADER_H
+        + PEEK_GAP
+        + (lines as f32) * PEEK_BODY_LH
+        + PEEK_GAP
+        + PEEK_FOOTER_H;
+    let header = row()
+        .w_full()
+        .h(PEEK_HEADER_H)
+        .gap(5.0)
+        .items_center()
+        .child(
+            text("PEEK ·")
+                .font(fold_meta_font().tracking(11.5 * 0.06))
+                .text_case(TextCase::Uppercase)
+                .color(secondary_ink()),
+        )
+        .child(
+            text(title.as_str())
+                .font(serif_font(13.0, 500.0, 16.0))
+                .color(card_body_ink())
+                .truncate(),
+        );
+    let body_text = if body.is_empty() {
+        "…".to_string()
+    } else {
+        body
+    };
+    let body_el = text(body_text.as_str())
+        .font(serif_font(PEEK_BODY_SIZE, 400.0, PEEK_BODY_LH))
+        .color(peek_body_ink())
+        .wrap()
+        .wrap_anywhere()
+        .w_full();
+    let footer = text("Click spine to unfold")
+        .font(fold_meta_font())
+        .color(fold_glyph_ink());
+    col()
+        .key(format!("reader:fold:peek:{}", id.0))
+        .w(gloss::MARGIN_CARD_W)
+        .h(card_h)
+        .absolute(0.0, peek_y)
+        .px(PEEK_PAD)
+        .py(PEEK_PAD)
+        .gap(PEEK_GAP)
+        .fill(peek_bg())
+        .border(1.0, peek_border())
+        .radius(4.0)
+        .instant_changes()
+        .motion(Spring::NONE)
+        .role("note")
+        .label(format!("PEEK · {title}"))
+        .child(header)
+        .child(body_el)
+        .child(footer)
+}
+
 fn error_view(error: &LoadError) -> El {
     let heading = error.heading();
     let message = error.message();
@@ -1949,16 +2640,25 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
         scroll_h
     };
     let has_open_gloss = shell.has_glosses();
+    let has_folds = shell.has_active_folds();
     let progress_text = format!("{}%", progress_percent(shell.scroll_y, max_scroll));
     let progress_w = 44.0;
     let header_gap = 12.0;
-    let title_w = if has_open_gloss && !margin_mode {
-        (geom.column_w - header_gap - progress_w - header_gap - TOP_HINT_W).max(80.0)
-    } else {
+    let right_in_lane = has_open_gloss && margin_mode;
+    let title_w = if right_in_lane {
         (geom.column_w - header_gap - progress_w).max(80.0)
+    } else {
+        let mut w = geom.column_w - header_gap - progress_w;
+        if has_folds {
+            w -= header_gap + UNFOLD_ALL_W;
+        }
+        if has_open_gloss {
+            w -= header_gap + TOP_HINT_W;
+        }
+        w.max(80.0)
     };
     let topbar_left = geom.page_pad;
-    let topbar_right = if has_open_gloss && margin_mode {
+    let topbar_right = if right_in_lane {
         // In wide mode the quiet Esc · Close action right-aligns to the outer edge of the
         // margin lane, leaving the column-width running title completely untruncated.
         (win_w
@@ -2004,30 +2704,63 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
                 .font_features([(*b"tnum", 1)])
                 .color(secondary_ink()),
         );
-    let topbar_right_el = if has_open_gloss {
-        let reset_btn = row()
-            .key("reader:topbar:reset")
-            .w(TOP_HINT_W)
-            .h(18.0)
-            .items_center()
-            .justify_end()
-            .radius(3.0)
-            .role("button")
-            .label("Esc · Close")
-            .hover_fill(hairline())
-            .on_press(|st: &mut ReaderState, tx: &mut Tx| {
-                st.reader.close_all_glosses(tx);
-            })
-            .child(
-                text("Esc · Close")
-                    .font(top_hint_font())
-                    .color(secondary_ink()),
-            );
-        row()
-            .gap(header_gap)
-            .items_center()
-            .child(progress_row)
-            .child(reset_btn)
+    let topbar_right_el = if has_folds || has_open_gloss {
+        let mut right_group = row().gap(header_gap).items_center().child(progress_row);
+        if has_folds {
+            let unfold_color = if shell.hovered_unfold_all {
+                accent_ink()
+            } else {
+                secondary_ink()
+            };
+            let unfold_btn = row()
+                .key("reader:topbar:unfold-all")
+                .w(UNFOLD_ALL_W)
+                .h(18.0)
+                .items_center()
+                .justify_end()
+                .radius(3.0)
+                .cursor(Cursor::Pointer)
+                .role("button")
+                .label("Unfold All")
+                .hover_fill(hairline())
+                .on_hover_change(|st: &mut ReaderState, inside: bool, tx: &mut Tx| {
+                    if st.reader.hovered_unfold_all != inside {
+                        st.reader.hovered_unfold_all = inside;
+                        tx.instant();
+                    }
+                })
+                .on_press(|st: &mut ReaderState, tx: &mut Tx| {
+                    st.reader.unfold_all_folds(tx);
+                })
+                .child(
+                    text("Unfold All")
+                        .font(top_hint_font())
+                        .color(unfold_color),
+                );
+            right_group = right_group.child(unfold_btn);
+        }
+        if has_open_gloss {
+            let reset_btn = row()
+                .key("reader:topbar:reset")
+                .w(TOP_HINT_W)
+                .h(18.0)
+                .items_center()
+                .justify_end()
+                .radius(3.0)
+                .role("button")
+                .label("Esc · Close")
+                .hover_fill(hairline())
+                .on_press(|st: &mut ReaderState, tx: &mut Tx| {
+                    st.reader.close_all_glosses(tx);
+                })
+                .child(
+                    text("Esc · Close")
+                        .font(top_hint_font())
+                        .color(secondary_ink()),
+                );
+            right_group = right_group.child(reset_btn);
+        }
+        right_group
     } else {
         progress_row
     };
@@ -2051,6 +2784,29 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
     shell.perf.gloss_layouts.set(shell.perf.gloss_layouts.get() + 1);
     let layout = shell.pipeline.layout(&shell.gloss_blocks, &effective_cfg);
     let placements = layout.placements();
+    let margins = block_margin_sequence(&shell.blocks);
+    let origin_offset = shell
+        .gloss_blocks
+        .first()
+        .map(|b| b.y0.0.to_f32_px())
+        .unwrap_or(0.0);
+    let measured = shell.gloss_blocks.len() == shell.blocks.len() && !shell.gloss_blocks.is_empty();
+    let segments: Vec<FoldSegment> = if measured && !layout.fold_layout().segments().is_empty() {
+        layout.fold_layout().segments().to_vec()
+    } else if shell.blocks.is_empty() {
+        Vec::new()
+    } else {
+        vec![FoldSegment {
+            doc_y0: ExpandedY(SubPx(0)),
+            doc_y1: ExpandedY(SubPx(0)),
+            screen_y0: ScreenY(SubPx(0)),
+            screen_h: SubPx(0),
+            kind: SegmentKind::Focus {
+                start_block: 0,
+                end_block: shell.blocks.len() - 1,
+            },
+        }]
+    };
 
     let mut interlines: Vec<Vec<ScreenGlossPlacement>> = vec![Vec::new(); shell.blocks.len()];
     if !margin_mode {
@@ -2075,159 +2831,206 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
         .pt(0.0)
         .pb(BOTTOM_PADDING)
         .gap(0.0);
-    let mut prev_bottom = 0.0_f32;
-    for (idx, block) in shell.blocks.iter().enumerate() {
-        let (top, mut bottom) = block_margins(&block.kind);
-        if matches!(&block.kind, BlockKind::ListItem { .. })
-            && !matches!(
-                shell.blocks.get(idx + 1).map(|next| &next.kind),
-                Some(BlockKind::ListItem { .. })
-            )
-        {
-            bottom = 14.0;
-        }
-        let effective_top = if idx == 0 {
-            top.max(TOP_BREATHING)
-        } else {
-            (top - prev_bottom).max(0.0)
-        };
-        let mut visible_cards: Vec<ScreenGlossPlacement> = interlines
-            .get(idx)
-            .map(|cards| {
-                cards
-                    .iter()
-                    .filter(|p| matches!(p, ScreenGlossPlacement::Interline { .. }))
-                    .copied()
-                    .collect()
-            })
-            .unwrap_or_default();
-        visible_cards.sort_by_key(|p| match *p {
-            ScreenGlossPlacement::Interline { y0, .. } => y0.0,
-            _ => SubPx(0),
-        });
-        let block_mb = if visible_cards.is_empty() {
-            bottom
-        } else {
-            0.0
-        };
-        let is_h1 = idx == 0 && shell.leading_h1;
-        let cue_sig = block_cue_signature(shell, idx);
-        let block_el = memo(
-            format!("reader:block:{idx}"),
-            (
-                column_w.to_bits(),
-                effective_top.to_bits(),
-                block_mb.to_bits(),
-                cue_sig,
-            ),
-            || {
-                shell
-                    .perf
-                    .block_builds
-                    .set(shell.perf.block_builds.get() + 1);
-                let block_el = render_block(shell, idx, block, effective_top, block_mb);
-                block_el.on_layout_tx(move |st: &mut ReaderState, rect: [f32; 4], tx: &mut Tx| {
-                    st.reader.record_block_layout(idx, rect);
-                    if is_h1 {
-                        st.reader.record_h1_layout(rect);
+    let mut prev_was_fold = false;
+    for seg in &segments {
+        match seg.kind {
+            SegmentKind::Focus {
+                start_block,
+                end_block,
+            } => {
+                for idx in start_block..=end_block {
+                    let Some(block) = shell.blocks.get(idx) else {
+                        continue;
+                    };
+                    let (orig_top, bottom) = margins.get(idx).copied().unwrap_or((0.0, 0.0));
+                    let effective_top = if prev_was_fold { 0.0 } else { orig_top };
+                    let mut visible_cards: Vec<ScreenGlossPlacement> = interlines
+                        .get(idx)
+                        .map(|cards| {
+                            cards
+                                .iter()
+                                .filter(|p| matches!(p, ScreenGlossPlacement::Interline { .. }))
+                                .copied()
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    visible_cards.sort_by_key(|p| match *p {
+                        ScreenGlossPlacement::Interline { y0, .. } => y0.0,
+                        _ => SubPx(0),
+                    });
+                    let block_mb = if visible_cards.is_empty() {
+                        bottom
+                    } else {
+                        0.0
+                    };
+                    let is_h1 = idx == 0 && shell.leading_h1;
+                    let cue_sig = block_cue_signature(shell, idx);
+                    let collapsible = matches!(block.kind, BlockKind::Heading(2 | 3))
+                        && fold::section_for_heading(&shell.sections, idx).is_some();
+                    let block_el = memo(
+                        format!("reader:block:{idx}"),
+                        (
+                            column_w.to_bits(),
+                            effective_top.to_bits(),
+                            block_mb.to_bits(),
+                            cue_sig,
+                        ),
+                        || {
+                            shell
+                                .perf
+                                .block_builds
+                                .set(shell.perf.block_builds.get() + 1);
+                            let block_el = render_block(shell, idx, block, effective_top, block_mb);
+                            block_el.on_layout_tx(
+                                move |st: &mut ReaderState, rect: [f32; 4], tx: &mut Tx| {
+                                    st.reader.record_block_layout(idx, rect);
+                                    if is_h1 {
+                                        st.reader.record_h1_layout(rect);
+                                    }
+                                    tx.live_only();
+                                },
+                            )
+                        },
+                    );
+                    let block_el = if collapsible {
+                        with_fold_affordance(shell, idx, effective_top, block_el)
+                    } else {
+                        block_el
+                    };
+                    column = column.child(block_el);
+                    if !visible_cards.is_empty() {
+                        let last = visible_cards.len() - 1;
+                        for (ci, placed_card) in visible_cards.iter().enumerate() {
+                            let ScreenGlossPlacement::Interline { id, height, .. } = *placed_card
+                            else {
+                                continue;
+                            };
+                            let height_px = height.to_f32_px();
+                            let Some(entry) =
+                                shell.pipeline.gloss_state().entry(id).copied()
+                            else {
+                                continue;
+                            };
+                            let Some(def) = shell.gloss_doc.def(id) else {
+                                continue;
+                            };
+                            if let Some(card) = render_gloss_card(
+                                shell,
+                                id,
+                                entry,
+                                def,
+                                height_px,
+                                false,
+                                column_w,
+                            ) {
+                                let mb = if ci == last { bottom } else { 0.0 };
+                                column = column.child(card.mb(mb));
+                            }
+                        }
                     }
-                    tx.live_only();
-                })
-            },
-        );
-        column = column.child(block_el);
-        if !visible_cards.is_empty() {
-            let last = visible_cards.len() - 1;
-            for (ci, placed_card) in visible_cards.iter().enumerate() {
-                let ScreenGlossPlacement::Interline { id, height, .. } = *placed_card else {
-                    continue;
-                };
-                let height_px = height.to_f32_px();
-                let Some(entry) = shell.pipeline.gloss_state().entry(id).copied() else {
-                    continue;
-                };
-                let Some(def) = shell.gloss_doc.def(id) else {
-                    continue;
-                };
-                if let Some(card) = render_gloss_card(
-                    shell,
-                    id,
-                    entry,
-                    def,
-                    height_px,
-                    false,
-                    column_w,
-                ) {
-                    let mb = if ci == last { bottom } else { 0.0 };
-                    column = column.child(card.mb(mb));
+                    prev_was_fold = false;
                 }
             }
-        }
-        prev_bottom = bottom;
-    }
-
-    let mut margin_lane: Option<El> = None;
-    if margin_mode {
-        let slots = margin_card_slots(shell, &layout);
-        if !slots.is_empty() {
-            let mut lane = col()
-                .key("reader:margin-lane")
-                .w(gloss::MARGIN_CARD_W)
-                .h_full()
-                .gap(0.0)
-                .instant_changes()
-                .motion(Spring::NONE);
-            let mut painted = 0usize;
-            for slot in &slots {
-                let height_px = placements.iter().find_map(|p| match *p {
-                    ScreenGlossPlacement::Margin { id, height, .. }
-                    | ScreenGlossPlacement::Interline { id, height, .. }
-                    | ScreenGlossPlacement::DimOverlay { id, height, .. }
-                        if id == slot.id =>
-                    {
-                        Some(height.to_f32_px())
-                    }
-                    _ => None,
-                });
-                let Some(height_px) = height_px else {
-                    continue;
+            SegmentKind::Fold {
+                id, start_block, ..
+            } => {
+                let margin_top = if prev_was_fold {
+                    0.0
+                } else {
+                    margins.get(start_block).map(|m| m.0).unwrap_or(0.0)
                 };
-                let Some(entry) = shell.pipeline.gloss_state().entry(slot.id).copied() else {
-                    continue;
-                };
-                let Some(def) = shell.gloss_doc.def(slot.id) else {
-                    continue;
-                };
-                if let Some(card) = render_gloss_card(
+                let folded_gloss_count = layout.folded_gloss_count(id);
+                let live = shell.fold_live_height.get(&id.0);
+                let spine = render_fold_spine(
                     shell,
-                    slot.id,
-                    entry,
-                    def,
-                    height_px,
-                    true,
-                    column_w,
-                ) {
-                    lane = lane.child(card);
-                    painted += 1;
-                }
-            }
-            if painted > 0 {
-                margin_lane = Some(lane);
+                    seg,
+                    folded_gloss_count,
+                    margin_top,
+                    live,
+                );
+                column = column.child(spine);
+                prev_was_fold = true;
             }
         }
     }
 
+    let flow = col()
+        .key("reader:flow")
+        .w(column_w + FOLD_GUTTER_STRIP)
+        .ml(-FOLD_GUTTER_STRIP)
+        .pl(FOLD_GUTTER_STRIP)
+        .gap(0.0)
+        .clip_x()
+        .instant_changes()
+        .motion(Spring::NONE)
+        .child(column);
     let mut content_row = row()
         .w_full()
         .pl(geom.page_pad)
         .gap(0.0)
         .instant_changes()
         .motion(Spring::NONE)
-        .child(column);
-    if let Some(lane) = margin_lane {
-        content_row = content_row
-            .child(el().w(gloss::MARGIN_GUTTER))
-            .child(lane);
+        .child(flow);
+    if margin_mode {
+        let mut lane = col()
+            .key("reader:margin-lane")
+            .w(gloss::MARGIN_CARD_W)
+            .h_full()
+            .gap(0.0)
+            .instant_changes()
+            .motion(Spring::NONE);
+        let slots = margin_card_slots(shell, &layout);
+        for slot in &slots {
+            let height_px = placements.iter().find_map(|p| match *p {
+                ScreenGlossPlacement::Margin { id, height, .. }
+                | ScreenGlossPlacement::Interline { id, height, .. }
+                | ScreenGlossPlacement::DimOverlay { id, height, .. }
+                    if id == slot.id =>
+                {
+                    Some(height.to_f32_px())
+                }
+                _ => None,
+            });
+            let Some(height_px) = height_px else {
+                continue;
+            };
+            let Some(entry) = shell.pipeline.gloss_state().entry(slot.id).copied() else {
+                continue;
+            };
+            let Some(def) = shell.gloss_doc.def(slot.id) else {
+                continue;
+            };
+            if let Some(card) = render_gloss_card(
+                shell,
+                slot.id,
+                entry,
+                def,
+                height_px,
+                true,
+                column_w,
+            ) {
+                lane = lane.child(card);
+            }
+        }
+        if let Some(hovered_id) = shell.hovered_spine
+            && let Some((peek_y, fold_id)) =
+                layout.fold_layout().segments().iter().find_map(|seg| match seg.kind {
+                    SegmentKind::Fold { id, .. } if id.0 == hovered_id => Some((
+                        origin_offset + seg.screen_y0.0.to_f32_px() + FOLD_SURFACE_BREATH,
+                        id,
+                    )),
+                    _ => None,
+                })
+            && shell
+                .pipeline
+                .fold_state()
+                .folds()
+                .iter()
+                .any(|fold| fold.id == fold_id && fold.target_bps.0 > 0)
+        {
+            lane = lane.child(render_fold_peek(shell, fold_id, peek_y));
+        }
+        content_row = content_row.child(el().w(gloss::MARGIN_GUTTER)).child(lane);
     }
 
     let metrics_rc = shell.metrics.clone();
@@ -3379,6 +4182,262 @@ mod tests {
         assert!(
             chain_nodes <= quiet_nodes + 4 * 64,
             "open chain node growth must be linear: {chain_nodes} vs quiet {quiet_nodes}"
+        );
+    }
+
+    fn hover_key(rt: &mut Runtime<ReaderState>, key: &str) {
+        let (x, y) = rt
+            .find(key)
+            .unwrap_or_else(|| panic!("missing hover target {key}"));
+        rt.pointer_move(x, y);
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+    }
+
+    fn click_fold_toggle(rt: &mut Runtime<ReaderState>, heading: usize) {
+        hover_key(rt, &format!("reader:block:{heading}"));
+        rt.click(&format!("reader:fold:toggle:{heading}"));
+        settle(rt, 24);
+    }
+
+    #[test]
+    fn pipeline_composition_folding_section_suppresses_open_gloss_and_unfold_restores() {
+        let mut rt = render_reader(ReaderShell::bundled(), (1280.0, 800.0));
+        settle(&mut rt, 4);
+        let baseline = block_rects(&rt);
+        rt.click("reader:cue:4:2");
+        settle(&mut rt, 24);
+        assert!(
+            element_rect(&rt, "reader:gloss:margin:2").is_some(),
+            "gloss [2] opens as a margin card anchored inside Section 1"
+        );
+
+        click_fold_toggle(&mut rt, 3);
+        assert!(element_rect(&rt, "reader:fold:spine:0").is_some());
+        let badge = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("reader:fold:spine:gloss-badge:0"))
+            .expect("folded gloss badge must mount when folded_gloss_count > 0");
+        assert_eq!(badge.label.as_deref(), Some("1 gloss"));
+        assert!(
+            element_rect(&rt, "reader:gloss:margin:2").is_none(),
+            "margin card must be suppressed while its anchor block is folded"
+        );
+        let cfg = pipeline_config(true);
+        let layout = rt
+            .state
+            .reader
+            .pipeline
+            .layout(&rt.state.reader.gloss_blocks, &cfg);
+        assert_eq!(layout.folded_gloss_count(FoldId(0)), 1);
+        assert!(
+            layout.placements().iter().all(|p| match *p {
+                ScreenGlossPlacement::Margin { id, .. }
+                | ScreenGlossPlacement::Interline { id, .. }
+                | ScreenGlossPlacement::DimOverlay { id, .. } => id != GlossId(2),
+            }),
+            "folded anchor placement must be absent from ScreenY placements"
+        );
+
+        rt.click("reader:fold:spine:0");
+        settle(&mut rt, 24);
+        assert!(element_rect(&rt, "reader:fold:spine:0").is_none());
+        assert!(
+            element_rect(&rt, "reader:gloss:margin:2").is_some(),
+            "unfolding restores the open margin gloss"
+        );
+        let layout = rt
+            .state
+            .reader
+            .pipeline
+            .layout(&rt.state.reader.gloss_blocks, &cfg);
+        assert_eq!(layout.folded_gloss_count(FoldId(0)), 0);
+        assert!(
+            layout.placements().iter().any(|p| matches!(
+                *p,
+                ScreenGlossPlacement::Margin { id, .. } if id == GlossId(2)
+            )),
+            "unfolded gloss returns through PipelineLayout::placements"
+        );
+        assert_same_block_rects(&baseline, &block_rects(&rt));
+
+        // Conditional top-bar Unfold All restores folds while preserving open glosses.
+        click_fold_toggle(&mut rt, 3);
+        assert!(element_rect(&rt, "reader:topbar:unfold-all").is_some());
+        assert!(element_rect(&rt, "reader:topbar:reset").is_some());
+        rt.click("reader:topbar:unfold-all");
+        settle(&mut rt, 24);
+        assert!(element_rect(&rt, "reader:fold:spine:0").is_none());
+        assert!(element_rect(&rt, "reader:gloss:margin:2").is_some());
+        assert_same_block_rects(&baseline, &block_rects(&rt));
+    }
+
+    #[test]
+    fn layered_esc_closes_glosses_first_then_unfolds_all_sections() {
+        let mut rt = render_reader(ReaderShell::bundled(), (1280.0, 800.0));
+        settle(&mut rt, 4);
+        let baseline = block_rects(&rt);
+        rt.click("reader:cue:4:2");
+        settle(&mut rt, 24);
+        click_fold_toggle(&mut rt, 3);
+        assert!(element_rect(&rt, "reader:fold:spine:0").is_some());
+        assert!(element_rect(&rt, "reader:gloss:margin:2").is_none());
+
+        press_escape(&mut rt);
+        settle(&mut rt, 30);
+        assert!(
+            rt.state.reader.pipeline.gloss_state().entries().is_empty(),
+            "first Esc closes every open gloss"
+        );
+        assert!(
+            rt.state.reader.has_active_folds() && element_rect(&rt, "reader:fold:spine:0").is_some(),
+            "first Esc must preserve the folded reading workspace"
+        );
+        assert!(element_rect(&rt, "reader:topbar:unfold-all").is_some());
+        assert!(element_rect(&rt, "reader:topbar:reset").is_none());
+
+        press_escape(&mut rt);
+        settle(&mut rt, 30);
+        assert!(!rt.state.reader.has_active_folds());
+        assert!(element_rect(&rt, "reader:fold:spine:0").is_none());
+        assert!(element_rect(&rt, "reader:topbar:unfold-all").is_none());
+        assert_same_block_rects(&baseline, &block_rects(&rt));
+    }
+
+    #[test]
+    fn spine_hover_peek_is_zero_shift_and_wide_only() {
+        let mut rt = render_reader(ReaderShell::bundled(), (1280.0, 800.0));
+        settle(&mut rt, 4);
+        click_fold_toggle(&mut rt, 3);
+        let folded_blocks = block_rects(&rt);
+        let spine = element_rect(&rt, "reader:fold:spine:0").expect("fold spine");
+        assert!((spine[2] - 660.0).abs() < 0.05, "spine aligned to 660px measure");
+        assert!(element_rect(&rt, "reader:fold:peek:0").is_none());
+
+        hover_key(&mut rt, "reader:fold:spine:0");
+        settle(&mut rt, 2);
+        let peek = element_rect(&rt, "reader:fold:peek:0").expect("wide hover peek");
+        assert!((peek[2] - 292.0).abs() < 0.05, "peek card width 292px");
+        assert!(peek[0] > spine[0] + spine[2], "peek sits in the right margin lane");
+        assert!(
+            peek[1] >= spine[1] - 0.05 && peek[1] <= spine[1] + spine[3] + 0.05,
+            "peek is level with the hovered spine: spine {spine:?}, peek {peek:?}"
+        );
+        assert_same_block_rects(&folded_blocks, &block_rects(&rt));
+        assert_eq!(element_rect(&rt, "reader:fold:spine:0"), Some(spine));
+
+        // Moving the pointer off the spine dismisses the peek immediately with zero shift.
+        hover_key(&mut rt, "reader:block:0");
+        settle(&mut rt, 2);
+        assert!(element_rect(&rt, "reader:fold:peek:0").is_none());
+        assert_same_block_rects(&folded_blocks, &block_rects(&rt));
+        assert_eq!(element_rect(&rt, "reader:fold:spine:0"), Some(spine));
+
+        // Narrow viewport (< 1120 px) skips the margin peek card entirely.
+        let mut narrow = render_reader(ReaderShell::bundled(), (760.0, 800.0));
+        settle(&mut narrow, 4);
+        click_fold_toggle(&mut narrow, 3);
+        let nspine = element_rect(&narrow, "reader:fold:spine:0").expect("narrow spine");
+        assert!((nspine[2] - 660.0).abs() < 0.05);
+        hover_key(&mut narrow, "reader:fold:spine:0");
+        settle(&mut narrow, 2);
+        assert_eq!(narrow.state.reader.hovered_spine, Some(0));
+        assert!(
+            element_rect(&narrow, "reader:fold:peek:0").is_none(),
+            "narrow viewport must not mount Option A peek"
+        );
+        for e in narrow.elements() {
+            assert!(
+                e.rect[0] >= -0.05 && e.rect[0] + e.rect[2] <= 760.05,
+                "narrow folded element overflows: {:?} {:?}",
+                e.key,
+                e.rect
+            );
+            assert!(!e.text_cut, "narrow folded element cut text: {:?}", e.key);
+        }
+    }
+
+    #[test]
+    fn fold_cycle_is_fast_bounded_and_linear() {
+        let mut rt = render_reader(ReaderShell::bundled(), (1280.0, 800.0));
+        settle(&mut rt, 4);
+        let baseline = block_rects(&rt);
+        let quiet_nodes = rt.elements().len();
+        let block_count = rt.state.reader.blocks.len();
+        assert!(block_count >= 20);
+        let baseline_y13 = element_rect(&rt, "reader:block:13").expect("section 2 heading")[1];
+        rt.state.reader.perf.reset();
+        let cycle_started = Instant::now();
+        let frames_per_phase = 24usize;
+
+        click_fold_toggle(&mut rt, 3);
+        let spine = element_rect(&rt, "reader:fold:spine:0").expect("fold spine");
+        assert!(element_rect(&rt, "reader:block:3").is_none(), "folded heading unmounts");
+        assert!(element_rect(&rt, "reader:block:10").is_none(), "folded body unmounts");
+        let next_h2 = element_rect(&rt, "reader:block:13").expect("next H2 remains");
+        assert!(
+            next_h2[1] < baseline_y13 - 50.0,
+            "subsequent H2 must pull upward into view: {baseline_y13} -> {}",
+            next_h2[1]
+        );
+        assert!(
+            spine[1] + spine[3] <= next_h2[1] + 0.05,
+            "fold spine must sit cleanly above the next H2 without overlap: {spine:?} / {next_h2:?}"
+        );
+        assert!(rt.elements().iter().all(|e| !e.text_cut));
+        let folded_nodes = rt.elements().len();
+
+        rt.click("reader:fold:spine:0");
+        settle(&mut rt, frames_per_phase);
+        assert!(element_rect(&rt, "reader:fold:spine:0").is_none());
+        assert_same_block_rects(&baseline, &block_rects(&rt));
+        let unfolded_nodes = rt.elements().len();
+        let wall_ms = cycle_started.elapsed().as_millis();
+
+        let p = &rt.state.reader.perf;
+        let view_calls = p.view_calls.get();
+        let block_builds = p.block_builds.get();
+        let spine_builds = p.spine_builds.get();
+        let live_syncs = p.live_syncs.get();
+        let fold_ticks = p.fold_step_ticks.get();
+        let measure_commits = p.measure_commits.get();
+        let block_cb = p.block_layout_cb.get();
+        let frames = frames_per_phase * 2;
+        eprintln!(
+            "M3PERF wall_ms={wall_ms} view_calls={view_calls} block_builds={block_builds} spine_builds={spine_builds} live_syncs={live_syncs} fold_ticks={fold_ticks} measure_commits={measure_commits} block_cb={block_cb} nodes={unfolded_nodes} (quiet {quiet_nodes}, folded {folded_nodes}) blocks={block_count} frames={frames}"
+        );
+        assert_eq!(measure_commits, 0, "fold cycle must not re-measure block spans");
+        assert_eq!(block_cb, 0, "no re-measurement callbacks accepted during fold animation");
+        assert!(
+            view_calls <= 12,
+            "fold animation must run on Live bindings, not per-tick full-document commits: {view_calls} views over {frames} frames"
+        );
+        assert!(
+            block_builds <= block_count as u32 + 8,
+            "memoized blocks must not rebuild per tick: {block_builds} builds for {block_count} blocks"
+        );
+        assert!(spine_builds <= 8, "spine rebuilds must stay bounded: {spine_builds}");
+        assert!(
+            live_syncs >= 4 && fold_ticks >= 4,
+            "virtual clock must drive Live updates: live_syncs={live_syncs} fold_ticks={fold_ticks}"
+        );
+        assert!(
+            fold_ticks <= frames as u32 + 2,
+            "single virtual-clock ticker: {fold_ticks} ticks across {frames} frames"
+        );
+        assert!(
+            folded_nodes <= quiet_nodes && folded_nodes + 32 >= quiet_nodes.saturating_sub(block_count * 4),
+            "folded node count must stay linear: folded {folded_nodes} vs quiet {quiet_nodes}"
+        );
+        assert_eq!(
+            unfolded_nodes, quiet_nodes,
+            "unfold restores the exact quiet node count"
+        );
+        let wall_budget_ms = if cfg!(debug_assertions) { 12_000 } else { 2_000 };
+        assert!(
+            wall_ms < wall_budget_ms,
+            "fold cycle wall-clock stayed within the debug-safe bound ({wall_budget_ms} ms): {wall_ms} ms"
         );
     }
 }

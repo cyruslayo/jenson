@@ -1,0 +1,4 @@
+[
+  {"t":0.05,"type":"move","key":"reader:block:3"},
+  {"t":0.25,"type":"click","key":"reader:fold:toggle:3"}
+]
