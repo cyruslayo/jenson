@@ -18,9 +18,11 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use fluid_gloss::{
-    BaseBlockSpan, BaseY, BlockId, GlossConfig, GlossEntry, GlossId, GlossLayout, GlossOp,
-    GlossState, GradientStage, Millis, PlacementPreference, PlacedGloss, ResolvedPlacement, SubPx,
-    UnravelResult,
+    GlossEntry, GlossOp, GlossState, GradientStage, PlacementPreference, UnravelResult,
+};
+use reader_pipeline::{
+    BaseBlockSpan, BaseY, BlockId, FoldConfig, GlossConfig, GlossId, Millis, PipelineConfig,
+    PipelineLayout, PipelineOp, PipelineState, ScreenGlossPlacement, SubPx, WearConfig,
 };
 use rune::{
     Color, Cx, El, Family, InlineAlign, InlineBox, Key, KeyEvent, Link, LinkPaint, Live, ScrollPos,
@@ -97,6 +99,10 @@ pub const LIST_MARKER_GAP: f32 = 6.0;
 pub const TOP_HINT_W: f32 = 76.0;
 /// Fixed line box height for prose inline cue slots (matches body leading).
 pub const CUE_LINE_H: f32 = 28.0;
+/// Virtual-clock collapse/expand duration for section folds in milliseconds.
+pub const FOLD_ANIM_MS: u64 = 180;
+/// Collapsed fold-segment height: 12 px breathing above and below a 40 px spine surface.
+pub const FOLD_COLLAPSED_H: f32 = 64.0;
 
 pub fn paper() -> Color {
     Color::srgb(0xF9F7F2)
@@ -231,34 +237,38 @@ fn gloss_render_signature(state: &GlossState, notice: Option<GlossId>) -> u64 {
     sig
 }
 
-/// Deterministic margin-lane card placement (document coordinates inside the scrolled content).
-/// Shared by the view and by live-rect animation ticks so both agree on every card position.
-fn margin_card_slots(shell: &ReaderShell, layout: &GlossLayout) -> Vec<MarginCardSlot> {
-    let entries = shell.gloss_state.entries();
+/// Deterministic margin-lane card placement (document coordinates inside the scrolled content),
+/// projected from `PipelineLayout`'s ScreenY margin placements. Shared by the view and by
+/// live-rect animation ticks so both agree on every card position, including folds above.
+fn margin_card_slots(shell: &ReaderShell, layout: &PipelineLayout) -> Vec<MarginCardSlot> {
+    let entries = shell.pipeline.gloss_state().entries();
     if entries.is_empty() {
         return Vec::new();
     }
-    let mut placed_by_id: BTreeMap<u32, PlacedGloss> = BTreeMap::new();
-    for placed in layout.placed() {
-        placed_by_id.insert(placed.id.0, *placed);
+    let origin = shell
+        .gloss_blocks
+        .first()
+        .map(|b| b.y0.0.to_f32_px())
+        .unwrap_or(0.0);
+    let mut height_by_id: BTreeMap<u32, f32> = BTreeMap::new();
+    for placement in layout.placements() {
+        let (id, height) = match *placement {
+            ScreenGlossPlacement::Margin { id, height, .. }
+            | ScreenGlossPlacement::Interline { id, height, .. }
+            | ScreenGlossPlacement::DimOverlay { id, height, .. } => (id, height),
+        };
+        height_by_id.insert(id.0, height.to_f32_px());
     }
-    let height_of = |id: GlossId| -> Option<f32> {
-        let placed = placed_by_id.get(&id.0)?;
-        Some(match placed.placement {
-            ResolvedPlacement::Margin { height, .. }
-            | ResolvedPlacement::Interline { height, .. } => height.to_f32_px(),
-            ResolvedPlacement::DimOverlay { height, .. } => height.to_f32_px(),
-        })
-    };
     let mut roots: Vec<(f32, GlossId)> = entries
         .iter()
         .filter(|entry| entry.depth == 0)
         .filter_map(|entry| {
-            let placed = placed_by_id.get(&entry.id.0)?;
-            match placed.placement {
-                ResolvedPlacement::Margin { y0, .. } => Some((y0.0.to_f32_px(), entry.id)),
+            layout.placements().iter().find_map(|p| match *p {
+                ScreenGlossPlacement::Margin { id, y0, .. } if id == entry.id => {
+                    Some((origin + y0.0.to_f32_px(), entry.id))
+                }
                 _ => None,
-            }
+            })
         })
         .collect();
     roots.sort_by(|a, b| {
@@ -269,7 +279,7 @@ fn margin_card_slots(shell: &ReaderShell, layout: &GlossLayout) -> Vec<MarginCar
 
     fn append_children(
         entries: &[GlossEntry],
-        height_of: &dyn Fn(GlossId) -> Option<f32>,
+        height_by_id: &BTreeMap<u32, f32>,
         parent: GlossId,
         slots: &mut Vec<MarginCardSlot>,
         cursor: &mut f32,
@@ -281,7 +291,7 @@ fn margin_card_slots(shell: &ReaderShell, layout: &GlossLayout) -> Vec<MarginCar
             .collect();
         children.sort_by_key(|child| child.0);
         for (_, child_id, depth) in children {
-            let Some(height) = height_of(child_id) else {
+            let Some(&height) = height_by_id.get(&child_id.0) else {
                 continue;
             };
             *cursor += 8.0;
@@ -293,26 +303,26 @@ fn margin_card_slots(shell: &ReaderShell, layout: &GlossLayout) -> Vec<MarginCar
                 rect: [indent, y, w, height],
             });
             *cursor = y + height;
-            append_children(entries, height_of, child_id, slots, cursor);
+            append_children(entries, height_by_id, child_id, slots, cursor);
         }
     }
 
     let mut slots = Vec::new();
     let mut cursor = 0.0_f32;
     let mut painted = false;
-    for (fluid_y0, root_id) in roots {
-        let Some(height) = height_of(root_id) else {
+    for (screen_y0, root_id) in roots {
+        let Some(&height) = height_by_id.get(&root_id.0) else {
             continue;
         };
         let min_y = if painted { cursor + 12.0 } else { 0.0 };
-        let y = fluid_y0.max(min_y);
+        let y = screen_y0.max(min_y);
         slots.push(MarginCardSlot {
             id: root_id,
             rect: [0.0, y, gloss::MARGIN_CARD_W, height],
         });
         cursor = y + height;
         painted = true;
-        append_children(entries, &height_of, root_id, &mut slots, &mut cursor);
+        append_children(entries, &height_by_id, root_id, &mut slots, &mut cursor);
     }
     slots
 }
@@ -407,6 +417,28 @@ pub fn gloss_config(margin_mode: bool) -> GlossConfig {
         // drifting into the prose column.
         max_margin_drift: SubPx::from_px(4096),
         anim_duration: Millis(gloss::GLOSS_ANIM_MS),
+    }
+}
+
+/// `doc-fold` configuration: one calm collapsed spine (64 px segment: 40 px surface plus 12 px
+/// breathing above and below) per folded section, independent of section length.
+pub fn fold_config() -> FoldConfig {
+    FoldConfig {
+        viewport_height: SubPx::from_px(1_000_000),
+        min_fold_h: SubPx::from_px(FOLD_COLLAPSED_H as i32),
+        page_thickness: SubPx(0),
+        max_visual_pages: 1,
+        overflow_cap_h: SubPx(0),
+        anim_duration: Millis(FOLD_ANIM_MS),
+    }
+}
+
+/// Composed `reader-pipeline` configuration for the reader shell.
+pub fn pipeline_config(margin_mode: bool) -> PipelineConfig {
+    PipelineConfig {
+        gloss: gloss_config(margin_mode),
+        fold: fold_config(),
+        ..PipelineConfig::default()
     }
 }
 
@@ -589,9 +621,10 @@ pub struct ReaderShell {
     pub h1_bottom_doc: f32,
     /// Parsed references, notation/glossary entries, and prose-only cues per block.
     pub gloss_doc: GlossDocument,
-    /// Verified fixed-point gloss state machine (`crates/fluid-gloss`).
-    pub gloss_state: GlossState,
-    /// Measured base block spans fed into `fluid-gloss` (document-load / width-change only).
+    /// Verified composed fixed-point pipeline (`crates/reader-pipeline`):
+    /// BaseY -> ExpandedY -> ScreenY scroll projection for glosses, folds, wear, and anchors.
+    pub pipeline: PipelineState,
+    /// Measured base block spans fed into `reader-pipeline` (document-load / width-change only).
     pub gloss_blocks: Vec<BaseBlockSpan>,
     pub measured_width: f32,
     pub pending_measure_width: f32,
@@ -655,7 +688,7 @@ impl ReaderShell {
             leading_h1: false,
             h1_bottom_doc: 0.0,
             gloss_doc: GlossDocument::default(),
-            gloss_state: GlossState::new(),
+            pipeline: PipelineState::default(),
             gloss_blocks: Vec::new(),
             measured_width: 0.0,
             pending_measure_width: 0.0,
@@ -712,6 +745,7 @@ impl ReaderShell {
             .filter(|t| !t.trim().is_empty())
             .unwrap_or_else(|| Self::fallback_title(name));
         let leading_h1 = matches!(blocks.first().map(|b| &b.kind), Some(BlockKind::Heading(1)));
+        let pipeline = PipelineState::new(blocks.len(), WearConfig::default());
         Self {
             blocks,
             title,
@@ -722,7 +756,7 @@ impl ReaderShell {
             leading_h1,
             h1_bottom_doc: 0.0,
             gloss_doc,
-            gloss_state: GlossState::new(),
+            pipeline,
             gloss_blocks: Vec::new(),
             measured_width: 0.0,
             pending_measure_width: 0.0,
@@ -796,7 +830,6 @@ impl ReaderShell {
     /// Records one block's Rune-measured rect. Measurements are accepted strictly for the
     /// current viewport width (document load or viewport-width change), never on mid-scroll moves.
     pub fn record_block_layout(&mut self, idx: usize, rect: [f32; 4]) {
-        self.perf.block_layout_cb.set(self.perf.block_layout_cb.get() + 1);
         if self.error.is_some() || idx >= self.blocks.len() {
             return;
         }
@@ -810,6 +843,7 @@ impl ReaderShell {
         {
             return;
         }
+        self.perf.block_layout_cb.set(self.perf.block_layout_cb.get() + 1);
         if (self.pending_measure_width - width).abs() > 0.01
             || self.pending_measures.len() != self.blocks.len()
         {
@@ -861,29 +895,31 @@ impl ReaderShell {
     /// opened (target > 0) so the cue accent changes on the click frame and stays stable through
     /// the virtual-clock open animation; false once closing starts.
     pub fn gloss_is_open(&self, id: GlossId) -> bool {
-        self.gloss_state
+        self.pipeline
+            .gloss_state()
             .entry(id)
             .is_some_and(|entry| entry.target_bps.0 > 0)
     }
 
     pub fn has_glosses(&self) -> bool {
-        self.gloss_state
+        self.pipeline
+            .gloss_state()
             .entries()
             .iter()
             .any(|entry| entry.current_bps.0 > 0 || entry.target_bps.0 > 0)
     }
 
-    /// Publishes the current `fluid-gloss` layout into the per-gloss `Live` bindings. Called on
-    /// every virtual-clock tick so animated card heights/rects update in place without a Rune view
-    /// rebuild.
+    /// Publishes the composed `reader-pipeline` layout into the per-gloss `Live` bindings.
+    /// Called on every virtual-clock tick so animated card heights and ScreenY rects update in
+    /// place without rebuilding the Rune view.
     fn sync_gloss_live_values(&self) {
-        if self.gloss_state.entries().is_empty() || self.gloss_blocks.is_empty() {
+        if self.pipeline.gloss_state().entries().is_empty() || self.gloss_blocks.is_empty() {
             return;
         }
         let win_w = self.current_gloss_width();
         let margin_mode = gloss::is_margin_mode(win_w);
-        let cfg = gloss_config(margin_mode);
-        let layout = self.gloss_state.layout(&self.gloss_blocks, &cfg);
+        let cfg = pipeline_config(margin_mode);
+        let layout = self.pipeline.layout(&self.gloss_blocks, &cfg);
         if margin_mode {
             for slot in margin_card_slots(self, &layout) {
                 if let Some(live) = self.gloss_live_rect.get(&slot.id.0) {
@@ -896,9 +932,9 @@ impl ReaderShell {
                 }
             }
         } else {
-            for placed in layout.placed() {
-                if let ResolvedPlacement::Interline { height, .. } = placed.placement
-                    && let Some(live) = self.gloss_live_height.get(&placed.id.0)
+            for placement in layout.placements() {
+                if let ScreenGlossPlacement::Interline { id, height, .. } = *placement
+                    && let Some(live) = self.gloss_live_height.get(&id.0)
                 {
                     let target = height.to_f32_px();
                     if (live.get() - target).abs() > 0.01 {
@@ -911,7 +947,7 @@ impl ReaderShell {
 
     fn apply_entry_content_height(
         &mut self,
-        cfg: &GlossConfig,
+        cfg: &PipelineConfig,
         entry: GlossEntry,
         new_height: SubPx,
     ) -> bool {
@@ -926,22 +962,25 @@ impl ReaderShell {
             content_height: new_height,
             preference: entry.preference,
         };
-        let _ = self
-            .gloss_state
-            .commit(&self.gloss_blocks, cfg, op, None);
+        let _ = self.pipeline.commit(
+            &self.gloss_blocks,
+            cfg,
+            PipelineOp::Gloss(op),
+            None,
+        );
         self.sync_gloss_live_values();
         true
     }
 
     /// Recomputes open card heights for a new viewport width/mode (layout-width changes only).
     fn refresh_gloss_content_heights(&mut self, win_w: f32) -> bool {
-        if self.gloss_state.entries().is_empty() {
+        if self.pipeline.gloss_state().entries().is_empty() {
             return false;
         }
         let margin_mode = gloss::is_margin_mode(win_w);
         let column_w = reader_column_geometry(win_w).column_w;
-        let cfg = gloss_config(margin_mode);
-        let entries: Vec<GlossEntry> = self.gloss_state.entries().to_vec();
+        let cfg = pipeline_config(margin_mode);
+        let entries: Vec<GlossEntry> = self.pipeline.gloss_state().entries().to_vec();
         let mut changed = false;
         for entry in entries {
             if entry.is_closing() {
@@ -968,11 +1007,11 @@ impl ReaderShell {
         changed
     }
 
-    fn clear_depth_notice(&mut self, cfg: &GlossConfig, win_w: f32) {
+    fn clear_depth_notice(&mut self, cfg: &PipelineConfig, win_w: f32) {
         let Some(id) = self.depth_limit_notice.take() else {
             return;
         };
-        let Some(entry) = self.gloss_state.entry(id).copied() else {
+        let Some(entry) = self.pipeline.gloss_state().entry(id).copied() else {
             return;
         };
         if entry.is_closing() {
@@ -994,20 +1033,23 @@ impl ReaderShell {
         let win_w = self.current_gloss_width();
         let margin_mode = gloss::is_margin_mode(win_w);
         let column_w = reader_column_geometry(win_w).column_w;
-        let cfg = gloss_config(margin_mode);
+        let cfg = pipeline_config(margin_mode);
         self.clear_depth_notice(&cfg, win_w);
         let Some(def) = self.gloss_doc.def(gloss_id).cloned() else {
             return;
         };
-        let existing = self.gloss_state.entry(gloss_id).copied();
+        let existing = self.pipeline.gloss_state().entry(gloss_id).copied();
         if let Some(entry) = existing
             && !entry.is_closing()
             && entry.parent.is_none()
             && entry.anchor_block == block_idx
         {
-            let _ = self
-                .gloss_state
-                .commit(&self.gloss_blocks, &cfg, GlossOp::Close(gloss_id), None);
+            let _ = self.pipeline.commit(
+                &self.gloss_blocks,
+                &cfg,
+                PipelineOp::Gloss(GlossOp::Close(gloss_id)),
+                None,
+            );
             self.sync_gloss_live_values();
             tx.instant();
             return;
@@ -1021,13 +1063,13 @@ impl ReaderShell {
             content_height: content_h,
             preference: PlacementPreference::Auto,
         };
-        let result = self.gloss_state.commit(
+        let result = self.pipeline.commit(
             &self.gloss_blocks,
             &cfg,
-            op,
+            PipelineOp::Gloss(op),
             Some(BlockId(block_idx as u32)),
         );
-        if result.result == UnravelResult::Applied {
+        if result.gloss_result == Some(UnravelResult::Applied) {
             self.sync_gloss_live_values();
             self.apply_gloss_scroll_delta(result.scroll_delta, tx);
             tx.instant();
@@ -1042,9 +1084,9 @@ impl ReaderShell {
         let win_w = self.current_gloss_width();
         let margin_mode = gloss::is_margin_mode(win_w);
         let column_w = reader_column_geometry(win_w).column_w;
-        let cfg = gloss_config(margin_mode);
+        let cfg = pipeline_config(margin_mode);
         self.clear_depth_notice(&cfg, win_w);
-        let Some(parent) = self.gloss_state.entry(parent_id).copied() else {
+        let Some(parent) = self.pipeline.gloss_state().entry(parent_id).copied() else {
             return;
         };
         if parent.is_closing() {
@@ -1053,13 +1095,16 @@ impl ReaderShell {
         let Some(child_def) = self.gloss_doc.def(child_id).cloned() else {
             return;
         };
-        if let Some(existing) = self.gloss_state.entry(child_id).copied()
+        if let Some(existing) = self.pipeline.gloss_state().entry(child_id).copied()
             && !existing.is_closing()
             && existing.parent == Some(parent_id)
         {
-            let _ = self
-                .gloss_state
-                .commit(&self.gloss_blocks, &cfg, GlossOp::Close(child_id), None);
+            let _ = self.pipeline.commit(
+                &self.gloss_blocks,
+                &cfg,
+                PipelineOp::Gloss(GlossOp::Close(child_id)),
+                None,
+            );
             tx.instant();
             return;
         }
@@ -1073,16 +1118,16 @@ impl ReaderShell {
             content_height: content_h,
             preference: PlacementPreference::Auto,
         };
-        let result = self.gloss_state.commit(
+        let result = self.pipeline.commit(
             &self.gloss_blocks,
             &cfg,
-            op,
+            PipelineOp::Gloss(op),
             Some(BlockId(parent.anchor_block as u32)),
         );
-        match result.result {
-            UnravelResult::DepthLimitReached => {
+        match result.gloss_result {
+            Some(UnravelResult::DepthLimitReached) => {
                 self.depth_limit_notice = Some(parent_id);
-                if let Some(parent_entry) = self.gloss_state.entry(parent_id).copied()
+                if let Some(parent_entry) = self.pipeline.gloss_state().entry(parent_id).copied()
                     && !parent_entry.is_closing()
                     && let Some(parent_def) = self.gloss_doc.def(parent_id).cloned()
                 {
@@ -1097,7 +1142,7 @@ impl ReaderShell {
                 }
                 tx.instant();
             }
-            UnravelResult::Applied => {
+            Some(UnravelResult::Applied) => {
                 self.sync_gloss_live_values();
                 self.apply_gloss_scroll_delta(result.scroll_delta, tx);
                 tx.instant();
@@ -1110,12 +1155,15 @@ impl ReaderShell {
     /// Card `×`: closes that gloss (and any child attached to it).
     pub fn close_gloss(&mut self, gloss_id: GlossId, tx: &mut Tx) {
         let win_w = self.current_gloss_width();
-        let cfg = gloss_config(gloss::is_margin_mode(win_w));
+        let cfg = pipeline_config(gloss::is_margin_mode(win_w));
         self.clear_depth_notice(&cfg, win_w);
-        if self.gloss_state.entry(gloss_id).is_some() {
-            let _ = self
-                .gloss_state
-                .commit(&self.gloss_blocks, &cfg, GlossOp::Close(gloss_id), None);
+        if self.pipeline.gloss_state().entry(gloss_id).is_some() {
+            let _ = self.pipeline.commit(
+                &self.gloss_blocks,
+                &cfg,
+                PipelineOp::Gloss(GlossOp::Close(gloss_id)),
+                None,
+            );
             self.sync_gloss_live_values();
             tx.instant();
         }
@@ -1123,15 +1171,18 @@ impl ReaderShell {
 
     /// `Esc` / top-bar `Esc · Close`: closes every open gloss and restores the quiet page.
     pub fn close_all_glosses(&mut self, tx: &mut Tx) {
-        if self.gloss_state.entries().is_empty() {
+        if self.pipeline.gloss_state().entries().is_empty() {
             return;
         }
         let win_w = self.current_gloss_width();
-        let cfg = gloss_config(gloss::is_margin_mode(win_w));
+        let cfg = pipeline_config(gloss::is_margin_mode(win_w));
         self.depth_limit_notice = None;
-        let _ = self
-            .gloss_state
-            .commit(&self.gloss_blocks, &cfg, GlossOp::CloseAll, None);
+        let _ = self.pipeline.commit(
+            &self.gloss_blocks,
+            &cfg,
+            PipelineOp::Gloss(GlossOp::CloseAll),
+            None,
+        );
         self.sync_gloss_live_values();
         tx.instant();
     }
@@ -1192,12 +1243,13 @@ pub fn poll(s: &mut ReaderState, t_sec: f64, tx: &mut Tx) -> bool {
     };
     let was_animating = s
         .reader
-        .gloss_state
+        .pipeline
+        .gloss_state()
         .entries()
         .iter()
         .any(|entry| entry.is_animating());
     s.reader.perf.gloss_steps.set(s.reader.perf.gloss_steps.get() + 1);
-    let animating = s.reader.gloss_state.step(Millis(dt_ms));
+    let animating = s.reader.pipeline.step(Millis(dt_ms));
     if was_animating || animating {
         s.reader.perf.gloss_step_ticks.set(s.reader.perf.gloss_step_ticks.get() + 1);
         // Animate in place: update the Live card heights/rects; only request a view commit if the
@@ -1207,7 +1259,10 @@ pub fn poll(s: &mut ReaderState, t_sec: f64, tx: &mut Tx) -> bool {
             tx.wake_after(Duration::ZERO);
         }
     }
-    let sig = gloss_render_signature(&s.reader.gloss_state, s.reader.depth_limit_notice);
+    let sig = gloss_render_signature(
+        s.reader.pipeline.gloss_state(),
+        s.reader.depth_limit_notice,
+    );
     if sig != s.reader.gloss_last_sig {
         s.reader.gloss_last_sig = sig;
         changed = true;
@@ -1220,7 +1275,7 @@ pub fn poll(s: &mut ReaderState, t_sec: f64, tx: &mut Tx) -> bool {
 
 pub fn on_key(s: &mut ReaderState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if matches!(ev.key, Key::Escape) {
-        if s.reader.has_glosses() || !s.reader.gloss_state.entries().is_empty() {
+        if s.reader.has_glosses() || !s.reader.pipeline.gloss_state().entries().is_empty() {
             s.reader.close_all_glosses(tx);
             return true;
         }
@@ -1992,23 +2047,23 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
         .child(title_slot)
         .child(topbar_right_el);
 
-    let effective_cfg = gloss_config(margin_mode);
+    let effective_cfg = pipeline_config(margin_mode);
     shell.perf.gloss_layouts.set(shell.perf.gloss_layouts.get() + 1);
-    let gloss_layout = shell.gloss_state.layout(&shell.gloss_blocks, &effective_cfg);
-    let placed = gloss_layout.placed();
+    let layout = shell.pipeline.layout(&shell.gloss_blocks, &effective_cfg);
+    let placements = layout.placements();
 
-    let mut interlines: Vec<Vec<PlacedGloss>> = vec![Vec::new(); shell.blocks.len()];
+    let mut interlines: Vec<Vec<ScreenGlossPlacement>> = vec![Vec::new(); shell.blocks.len()];
     if !margin_mode {
-        for p in placed {
-            if let ResolvedPlacement::Interline { .. } = p.placement
-                && p.anchor_block < interlines.len()
+        for &p in placements {
+            if let ScreenGlossPlacement::Interline { anchor_block, .. } = p
+                && anchor_block < interlines.len()
             {
-                interlines[p.anchor_block].push(*p);
+                interlines[anchor_block].push(p);
             }
         }
         for list in &mut interlines {
-            list.sort_by_key(|p| match p.placement {
-                ResolvedPlacement::Interline { y0, .. } => y0.0,
+            list.sort_by_key(|p| match *p {
+                ScreenGlossPlacement::Interline { y0, .. } => y0.0,
                 _ => SubPx(0),
             });
         }
@@ -2036,18 +2091,18 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
         } else {
             (top - prev_bottom).max(0.0)
         };
-        let mut visible_cards: Vec<PlacedGloss> = interlines
+        let mut visible_cards: Vec<ScreenGlossPlacement> = interlines
             .get(idx)
             .map(|cards| {
                 cards
                     .iter()
-                    .filter(|p| matches!(p.placement, ResolvedPlacement::Interline { .. }))
+                    .filter(|p| matches!(p, ScreenGlossPlacement::Interline { .. }))
                     .copied()
                     .collect()
             })
             .unwrap_or_default();
-        visible_cards.sort_by_key(|p| match p.placement {
-            ResolvedPlacement::Interline { y0, .. } => y0.0,
+        visible_cards.sort_by_key(|p| match *p {
+            ScreenGlossPlacement::Interline { y0, .. } => y0.0,
             _ => SubPx(0),
         });
         let block_mb = if visible_cards.is_empty() {
@@ -2071,11 +2126,12 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
                     .block_builds
                     .set(shell.perf.block_builds.get() + 1);
                 let block_el = render_block(shell, idx, block, effective_top, block_mb);
-                block_el.on_layout(move |st: &mut ReaderState, rect: [f32; 4]| {
+                block_el.on_layout_tx(move |st: &mut ReaderState, rect: [f32; 4], tx: &mut Tx| {
                     st.reader.record_block_layout(idx, rect);
                     if is_h1 {
                         st.reader.record_h1_layout(rect);
                     }
+                    tx.live_only();
                 })
             },
         );
@@ -2083,19 +2139,19 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
         if !visible_cards.is_empty() {
             let last = visible_cards.len() - 1;
             for (ci, placed_card) in visible_cards.iter().enumerate() {
-                let ResolvedPlacement::Interline { height, .. } = placed_card.placement else {
+                let ScreenGlossPlacement::Interline { id, height, .. } = *placed_card else {
                     continue;
                 };
                 let height_px = height.to_f32_px();
-                let Some(entry) = shell.gloss_state.entry(placed_card.id).copied() else {
+                let Some(entry) = shell.pipeline.gloss_state().entry(id).copied() else {
                     continue;
                 };
-                let Some(def) = shell.gloss_doc.def(placed_card.id) else {
+                let Some(def) = shell.gloss_doc.def(id) else {
                     continue;
                 };
                 if let Some(card) = render_gloss_card(
                     shell,
-                    placed_card.id,
+                    id,
                     entry,
                     def,
                     height_px,
@@ -2112,7 +2168,7 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
 
     let mut margin_lane: Option<El> = None;
     if margin_mode {
-        let slots = margin_card_slots(shell, &gloss_layout);
+        let slots = margin_card_slots(shell, &layout);
         if !slots.is_empty() {
             let mut lane = col()
                 .key("reader:margin-lane")
@@ -2123,15 +2179,20 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
                 .motion(Spring::NONE);
             let mut painted = 0usize;
             for slot in &slots {
-                let Some(placed_card) = placed.iter().find(|p| p.id == slot.id) else {
+                let height_px = placements.iter().find_map(|p| match *p {
+                    ScreenGlossPlacement::Margin { id, height, .. }
+                    | ScreenGlossPlacement::Interline { id, height, .. }
+                    | ScreenGlossPlacement::DimOverlay { id, height, .. }
+                        if id == slot.id =>
+                    {
+                        Some(height.to_f32_px())
+                    }
+                    _ => None,
+                });
+                let Some(height_px) = height_px else {
                     continue;
                 };
-                let height_px = match placed_card.placement {
-                    ResolvedPlacement::Margin { height, .. }
-                    | ResolvedPlacement::Interline { height, .. } => height.to_f32_px(),
-                    ResolvedPlacement::DimOverlay { height, .. } => height.to_f32_px(),
-                };
-                let Some(entry) = shell.gloss_state.entry(slot.id).copied() else {
+                let Some(entry) = shell.pipeline.gloss_state().entry(slot.id).copied() else {
                     continue;
                 };
                 let Some(def) = shell.gloss_doc.def(slot.id) else {
@@ -3040,7 +3101,7 @@ mod tests {
         assert!(element_rect(&rt, "reader:gloss:margin:2").is_none());
         assert!(element_rect(&rt, "reader:topbar:reset").is_none());
         assert_same_block_rects(&baseline, &block_rects(&rt));
-        assert!(rt.state.reader.gloss_state.entries().is_empty());
+        assert!(rt.state.reader.pipeline.gloss_state().entries().is_empty());
     }
 
     #[test]
@@ -3181,7 +3242,7 @@ mod tests {
         assert!(element_rect(&rt, "reader:gloss:margin:2").is_none());
         assert!(element_rect(&rt, "reader:topbar:reset").is_none());
         assert_same_block_rects(&baseline, &block_rects(&rt));
-        assert!(rt.state.reader.gloss_state.entries().is_empty());
+        assert!(rt.state.reader.pipeline.gloss_state().entries().is_empty());
     }
 
     #[test]
