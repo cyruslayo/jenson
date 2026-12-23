@@ -10,6 +10,7 @@
 3. **Tier 3 — `apps/reader` (Rune Host & Scene Labs)**
    - Single binary hosting `apps/reader/src/scenes/` (`smoke`, `fold`, `gloss`, `saliency`) wired via `AppSpec::scenes`.
    - Scene labs animated by Tier 1 fixed-point clocks (`step(dt)`): disable Rune's implicit exit/layout transitions on the animated subtree (`instant_changes()`, `motion(Spring::NONE)`, `tx.instant()`) so only deterministic layout motion renders.
+   - Keep static prose/card blocks behind `memo` and drive Tier 1 virtual-clock animations (`fluid-gloss`, `doc-fold`, `read-wear`) through Rune `Live` bindings—never trigger full-document view commits per animation tick.
 
 ## Firewall Rules
 - Windows: `powershell -File scripts/check-firewall.ps1`

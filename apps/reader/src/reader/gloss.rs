@@ -123,13 +123,35 @@ pub struct GlossDef {
     pub id: GlossId,
     #[allow(dead_code)]
     pub kind: GlossKind,
-    /// Uppercase marginalia header, e.g. `REFERENCE [1]` or `NOTATION · α`.
+    /// Marginalia header, e.g. `REFERENCE [1]` or `NOTATION · α`. The category prefix is
+    /// uppercase while the symbol/term suffix keeps its literal authored case.
     pub header: String,
     /// Smart-punctuated plain card body.
     pub body: String,
     pub body_spans: Vec<Span>,
     /// Clickable nested citation cues inside `body`.
     pub nested_cues: Vec<Cue>,
+}
+
+impl GlossDef {
+    /// Splits the header into its category prefix (`REFERENCE`, `NOTATION`, `GLOSSARY`) and
+    /// the literal-case suffix (`[1]`, `α`, `span anchor`).
+    pub fn header_parts(&self) -> (&str, &str) {
+        match self.kind {
+            GlossKind::Reference { .. } => {
+                self.header.split_once(' ').unwrap_or((self.header.as_str(), ""))
+            }
+            GlossKind::Notation { .. } => {
+                self.header.split_once(" · ").unwrap_or((self.header.as_str(), ""))
+            }
+        }
+    }
+
+    /// Symbols and glossary terms render in Source Serif 4 so Greek glyphs match the prose;
+    /// reference markers keep the compact header sans face.
+    pub fn header_label_uses_serif(&self) -> bool {
+        matches!(self.kind, GlossKind::Notation { .. })
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -859,6 +881,30 @@ span anchor [3]
         assert!(alpha.body.contains("Scaling coefficient"));
         let anchor = doc.def(GlossId(TERM_GLOSS_BASE + 2)).expect("span anchor");
         assert_eq!(anchor.header, "GLOSSARY · span anchor");
+    }
+
+    #[test]
+    fn header_prefix_uppercases_category_but_preserves_greek_case() {
+        let src = "## Notation\n\n- **α** — Scaling coefficient.\n- **θ** — Threshold.\n\n## Glossary\n\n- **span anchor** — Durable reference.\n";
+        let blocks = parse_markdown(src);
+        let doc = parse_gloss_document(src, &blocks);
+        let alpha = doc.def(GlossId(TERM_GLOSS_BASE)).expect("alpha");
+        let theta = doc.def(GlossId(TERM_GLOSS_BASE + 1)).expect("theta");
+        let anchor = doc.def(GlossId(TERM_GLOSS_BASE + 2)).expect("span anchor");
+        assert_eq!(alpha.header, "NOTATION · α");
+        assert_eq!(theta.header, "NOTATION · θ");
+        assert_eq!(alpha.header_parts(), ("NOTATION", "α"));
+        assert_eq!(theta.header_parts(), ("NOTATION", "θ"));
+        assert_eq!(anchor.header_parts(), ("GLOSSARY", "span anchor"));
+        assert_eq!(anchor.header, "GLOSSARY · span anchor");
+        for (def, symbol) in [(&alpha, "α"), (&theta, "θ")] {
+            assert!(def.header_label_uses_serif(), "math symbol must use serif face");
+            assert!(!def.header.contains('Α'), "alpha must not be uppercased: {}", def.header);
+            assert!(!def.header.contains('Θ'), "theta must not be uppercased: {}", def.header);
+            assert_eq!(def.header_parts().1, symbol);
+        }
+        assert!(!anchor.header.contains("SPAN ANCHOR"));
+        assert_eq!(anchor.header_parts().1, "span anchor");
     }
 
     #[test]

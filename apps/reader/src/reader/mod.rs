@@ -146,6 +146,10 @@ pub fn card_body_ink() -> Color {
 pub fn term_underline() -> Color {
     Color::srgb(0xC8BFB0)
 }
+/// Resting hairline underline for clickable notation/glossary terms.
+pub fn term_cue_underline() -> Color {
+    Color::srgb(0xC8C0B2)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoadErrorKind {
@@ -1309,7 +1313,7 @@ fn document_cue_el(
         }
         CueKind::Term => {
             let color = if open { accent } else { base_color };
-            let underline = Some(if open { accent } else { term_underline() });
+            let underline = Some(if open { accent } else { term_cue_underline() });
             (base_font, color, underline)
         }
     };
@@ -1681,19 +1685,35 @@ fn render_gloss_card_content(
                         .font(close_glyph_font())
                         .color(secondary_ink()),
                 );
+            let (category, label) = def.header_parts();
+            let mut prefix = category.to_string();
+            if def.header_label_uses_serif() {
+                prefix.push_str(" ·");
+            }
+            let prefix_text = text(prefix.as_str())
+                .font(card_header_font())
+                .text_case(TextCase::Uppercase)
+                .color(secondary_ink());
+            let label_text = if def.header_label_uses_serif() {
+                text(label)
+                    .font(serif_font(13.0, 400.0, 16.0))
+                    .color(secondary_ink())
+            } else {
+                text(label).font(card_header_font()).color(secondary_ink())
+            };
+            let header_title = row()
+                .gap(4.0)
+                .items_center()
+                .label(header_label)
+                .child(prefix_text)
+                .child(label_text);
             let header = row()
                 .w_full()
                 .h(gloss::CARD_HEADER_H)
                 .gap(6.0)
                 .items_center()
                 .justify_between()
-                .child(
-                    text(def.header.as_str())
-                        .font(card_header_font())
-                        .text_case(TextCase::Uppercase)
-                        .color(secondary_ink())
-                        .label(header_label),
-                )
+                .child(header_title)
                 .child(close_btn);
             let body_wrap = col()
                 .w_full()
@@ -2882,6 +2902,88 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn gloss_card_headers_preserve_literal_greek_case_in_serif() {
+        let mut rt = render_reader(ReaderShell::bundled(), (1280.0, 800.0));
+        settle(&mut rt, 4);
+        rt.update(|st, tx| {
+            st.reader
+                .toggle_cue(17, GlossId(gloss::TERM_GLOSS_BASE), tx);
+        });
+        settle(&mut rt, 20);
+        let els = rt.elements();
+        let alpha = els
+            .iter()
+            .find(|e| {
+                e.text.as_deref() == Some("α")
+                    && e.path.contains("reader:gloss:margin:1000")
+            })
+            .expect("rendered α header label");
+        let alpha_style = alpha.text_style.clone().expect("α text style");
+        assert_eq!(alpha_style.family.as_deref(), Some(SERIF_FAMILY));
+        assert_eq!(alpha_style.size, 13.0);
+        let prefix = els
+            .iter()
+            .find(|e| {
+                e.text.as_deref() == Some("NOTATION ·")
+                    && e.path.contains("reader:gloss:margin:1000")
+            })
+            .expect("uppercase category prefix");
+        let prefix_style = prefix.text_style.clone().expect("prefix style");
+        assert_eq!(prefix_style.family.as_deref(), Some(HEADER_SANS_FAMILY));
+        assert_eq!(prefix_style.size, 11.5);
+        let alpha_card = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some("reader:gloss:margin:1000"))
+            .expect("α margin card");
+        assert_eq!(alpha_card.label.as_deref(), Some("NOTATION · α"));
+        assert!(
+            !els.iter().any(|e| {
+                e.text.as_deref().is_some_and(|t| {
+                    t.contains('Α') || t.contains('Θ') || t.contains("NOTATION · A")
+                })
+            }),
+            "must never uppercase Greek symbols or render them as Latin A"
+        );
+
+        rt.update(|st, tx| {
+            st.reader
+                .toggle_cue(17, GlossId(gloss::TERM_GLOSS_BASE + 1), tx);
+        });
+        settle(&mut rt, 20);
+        let els = rt.elements();
+        let theta = els
+            .iter()
+            .find(|e| {
+                e.text.as_deref() == Some("θ")
+                    && e.path.contains("reader:gloss:margin:1001")
+            })
+            .expect("rendered θ header label");
+        let theta_style = theta.text_style.clone().expect("θ text style");
+        assert_eq!(theta_style.family.as_deref(), Some(SERIF_FAMILY));
+        assert_eq!(theta_style.size, 13.0);
+        let theta_card = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some("reader:gloss:margin:1001"))
+            .expect("θ margin card");
+        assert_eq!(theta_card.label.as_deref(), Some("NOTATION · θ"));
+        assert!(
+            !els.iter().any(|e| {
+                e.text
+                    .as_deref()
+                    .is_some_and(|t| t.contains('Α') || t.contains('Θ'))
+            }),
+            "must never uppercase Greek symbols"
+        );
+        assert!(els.iter().all(|e| !e.text_cut));
+    }
+
+    #[test]
+    fn resting_term_cue_uses_whisper_hairline_underline() {
+        assert_eq!(term_cue_underline(), Color::srgb(0xC8C0B2));
+        assert_ne!(term_cue_underline(), accent_ink());
     }
 
     #[test]
