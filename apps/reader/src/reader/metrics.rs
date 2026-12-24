@@ -11,6 +11,8 @@ const SOURCE_SERIF_REGULAR: &[u8] =
     include_bytes!("../../assets/fonts/SourceSerif4-Regular.ttf");
 const SOURCE_SERIF_ITALIC: &[u8] =
     include_bytes!("../../assets/fonts/SourceSerif4-Italic.ttf");
+const PLEX_SANS_MEDIUM: &[u8] =
+    include_bytes!("../../assets/fonts/IBMPlexSans-Medium.ttf");
 
 #[derive(Debug)]
 pub struct FontMetrics {
@@ -227,6 +229,14 @@ pub fn source_serif_italic() -> &'static FontMetrics {
     METRICS.get_or_init(|| {
         FontMetrics::parse(SOURCE_SERIF_ITALIC)
             .expect("bundled Source Serif 4 Italic must contain hmtx/cmap format 4")
+    })
+}
+
+pub fn plex_sans_medium() -> &'static FontMetrics {
+    static METRICS: OnceLock<FontMetrics> = OnceLock::new();
+    METRICS.get_or_init(|| {
+        FontMetrics::parse(PLEX_SANS_MEDIUM)
+            .expect("bundled IBM Plex Sans Medium must contain hmtx/cmap format 4")
     })
 }
 

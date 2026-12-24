@@ -11,6 +11,7 @@ pub mod fold;
 pub mod gloss;
 pub mod markdown;
 pub mod metrics;
+pub mod wear;
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -25,17 +26,19 @@ use fluid_gloss::{
 use reader_pipeline::{
     BaseBlockSpan, BaseY, BlockId, Bps, ExpandedY, FoldConfig, FoldId, FoldOp, GlossConfig,
     GlossId, Millis, PipelineConfig, PipelineLayout, PipelineOp, PipelineState,
-    ScreenGlossPlacement, ScreenY, SubPx, WearConfig,
+    ScreenGlossPlacement, ScreenY, SubPx,
 };
 use rune::{
     Anim, Color, Cursor, Cx, El, Family, InlineAlign, InlineBox, Key, KeyEvent, Link, LinkPaint,
-    Live, ScrollPos, ScrollSpec, Span, SpanBox, Spring, TextCase, TextStyle, Tx, WheelEvent, col,
+    Live, PointerEvent, ScrollPos, ScrollSpec, Span, SpanBox, Spring, TextCase, TextStyle, Tx, WakeKey,
+    WheelEvent, col,
     el, memo, rich, row, text,
 };
 
 use crate::scenes::{ReaderState, SceneId};
 use gloss::{Cue, CueKind, GlossDef, GlossDocument};
 use markdown::{Block, BlockKind, parse_markdown};
+use wear::WearUi;
 
 /// Bundled default document. Kept at the repository root so it is shared with tooling and docs.
 pub const SAMPLE_PAPER: &str = include_str!("../../../../assets/sample_paper.md");
@@ -122,6 +125,10 @@ pub const FOLD_HIT_SIZE: f32 = 24.0;
 pub const FOLD_GUTTER_STRIP: f32 = FOLD_GUTTER_OFFSET + FOLD_HIT_SIZE * 0.5;
 /// Width reserved for the conditional `Unfold All` top-bar action.
 pub const UNFOLD_ALL_W: f32 = 68.0;
+/// Width reserved for the always-present `Skim` top-bar toggle.
+pub const SKIM_W: f32 = 30.0;
+/// Replaceable poll wake used while reading dwell accumulates.
+const DWELL_WAKE: WakeKey = WakeKey::new(0x4D34);
 /// Option A hover-peek card metrics.
 pub const PEEK_PAD: f32 = 14.0;
 pub const PEEK_BODY_SIZE: f32 = 14.0;
@@ -642,6 +649,10 @@ pub struct GlossPerf {
     pub block_builds: Cell<u32>,
     pub card_builds: Cell<u32>,
     pub spine_builds: Cell<u32>,
+    /// Skim fade ticks, block `Live` opacity writes, and wear geometry publications.
+    pub wear_step_ticks: Cell<u32>,
+    pub opacity_publishes: Cell<u32>,
+    pub wear_publishes: Cell<u32>,
     pub click_ns: Cell<u64>,
     pub view_ns: Cell<u64>,
 }
@@ -667,6 +678,9 @@ impl GlossPerf {
         self.block_builds.set(0);
         self.card_builds.set(0);
         self.spine_builds.set(0);
+        self.wear_step_ticks.set(0);
+        self.opacity_publishes.set(0);
+        self.wear_publishes.set(0);
         self.click_ns.set(0);
         self.view_ns.set(0);
     }
@@ -719,6 +733,8 @@ pub struct ReaderShell {
     pub hovered_unfold_all: bool,
     /// Structural fold signature used to detect folds pruned after an unfold animation.
     pub fold_last_sig: u64,
+    /// Skim Mode and live read-wear presentation state.
+    pub wear: WearUi,
     /// Instrumentation for the Layer 1 performance regression tests.
     pub perf: GlossPerf,
 }
@@ -821,6 +837,7 @@ impl ReaderShell {
             hovered_toggle: None,
             hovered_unfold_all: false,
             fold_last_sig: fold_structure_signature(&[]),
+            wear: WearUi::default(),
             perf: GlossPerf::default(),
         }
     }
@@ -865,7 +882,8 @@ impl ReaderShell {
             .filter(|t| !t.trim().is_empty())
             .unwrap_or_else(|| Self::fallback_title(name));
         let leading_h1 = matches!(blocks.first().map(|b| &b.kind), Some(BlockKind::Heading(1)));
-        let pipeline = PipelineState::new(blocks.len(), WearConfig::default());
+        let pipeline = PipelineState::new(blocks.len(), wear::wear_config());
+        let wear = WearUi::new(&blocks, &gloss_doc);
         let sections = fold::extract_section_ranges(&blocks);
         let fold_last_sig = fold_structure_signature(pipeline.fold_state().folds());
         Self {
@@ -897,6 +915,7 @@ impl ReaderShell {
             hovered_toggle: None,
             hovered_unfold_all: false,
             fold_last_sig,
+            wear,
             perf: GlossPerf::default(),
         }
     }
@@ -1053,6 +1072,7 @@ impl ReaderShell {
         self.perf
             .live_syncs
             .set(self.perf.live_syncs.get() + 1);
+        self.publish_wear_geometry();
         let layout = self.pipeline.layout(&self.gloss_blocks, &cfg);
 
         let mut active_folds: Vec<u32> = Vec::new();
@@ -1544,13 +1564,6 @@ pub fn init_app() -> ReaderState {
 }
 
 pub fn poll(s: &mut ReaderState, t_sec: f64, tx: &mut Tx) -> bool {
-    let was_animating = s
-        .reader
-        .pipeline
-        .gloss_state()
-        .entries()
-        .iter()
-        .any(|entry| entry.is_animating());
     let fold_was_animating = s
         .reader
         .pipeline
@@ -1558,11 +1571,13 @@ pub fn poll(s: &mut ReaderState, t_sec: f64, tx: &mut Tx) -> bool {
         .folds()
         .iter()
         .any(|fold| fold.is_animating());
-    let was_any_animating =
-        was_animating || fold_was_animating || s.reader.pipeline.wear_is_animating();
-    let mut changed = s.reader.sync_metrics_with_animation(was_any_animating);
+    // Gloss/fold animations move geometry; Skim fades only change ink. They are tracked apart so
+    // a fade never triggers a layout sync or a settle commit.
+    let geometry_was_animating = s.reader.geometry_is_animating();
+    let mut changed = s.reader.sync_metrics_with_animation(geometry_was_animating);
     if s.reader.measure_sync_pending {
         s.reader.measure_sync_pending = false;
+        s.reader.publish_wear_geometry();
         changed = true;
     }
     let view_width = s.reader.view_width.get();
@@ -1575,39 +1590,68 @@ pub fn poll(s: &mut ReaderState, t_sec: f64, tx: &mut Tx) -> bool {
             changed = true;
         }
     }
+    s.reader.sync_skim_inputs();
+
     let prev = s.reader.gloss_last_t_sec.replace(t_sec);
     let dt_ms = match prev {
         Some(p) if t_sec > p => (((t_sec - p) * 1000.0).round().max(0.0) as u64).max(1),
         _ => 0,
     };
-    s.reader.perf.gloss_steps.set(s.reader.perf.gloss_steps.get() + 1);
-    let animating = s.reader.pipeline.step(Millis(dt_ms));
-    let fold_animating = s
+    let engaged_ms = s
         .reader
-        .pipeline
-        .fold_state()
-        .folds()
-        .iter()
-        .any(|fold| fold.is_animating());
-    if fold_was_animating || fold_animating {
+        .wear
+        .clock
+        .advance(t_sec, tx.input_waiting(), tx.window_visible());
+    let wear_was_animating = s.reader.pipeline.wear_is_animating();
+    let step_ms = if geometry_was_animating || wear_was_animating {
+        if s.reader.wear.anim_in_flight {
+            dt_ms
+        } else {
+            dt_ms.min(wear::FIRST_STEP_MS)
+        }
+    } else {
+        // At rest only reading dwell advances, and only while the reader is engaged.
+        engaged_ms
+    };
+    if engaged_ms > 0 {
+        s.reader.record_dwell(engaged_ms, step_ms);
+    }
+    s.reader.perf.gloss_steps.set(s.reader.perf.gloss_steps.get() + 1);
+    let animating = s.reader.pipeline.step(Millis(step_ms));
+    s.reader.wear.anim_in_flight = animating;
+    let geometry_animating = s.reader.geometry_is_animating();
+    if fold_was_animating {
         s.reader
             .perf
             .fold_step_ticks
             .set(s.reader.perf.fold_step_ticks.get() + 1);
     }
-    if was_any_animating || animating || fold_animating {
+    if geometry_was_animating || geometry_animating {
         s.reader.perf.gloss_step_ticks.set(s.reader.perf.gloss_step_ticks.get() + 1);
         // Animate in place: publish reader-pipeline's fold heights and ScreenY card rects to
         // Rune Live bindings; only request a view commit when a structure/content signature
         // actually changes (never per tick).
         s.reader.sync_pipeline_live_values();
-        if animating || fold_animating {
-            tx.wake_after(Duration::ZERO);
-        }
     }
-    if was_any_animating && !animating && !fold_animating {
+    if wear_was_animating {
+        s.reader.perf.wear_step_ticks.set(s.reader.perf.wear_step_ticks.get() + 1);
+        s.reader.publish_block_opacity();
+    }
+    if engaged_ms > 0 {
+        s.reader.publish_wear_if_changed();
+    }
+    if animating {
+        tx.wake_after(Duration::ZERO);
+    }
+    if tx.window_visible() && s.reader.wear.clock.is_engaged(t_sec) {
+        tx.wake_after_key(DWELL_WAKE, Duration::from_millis(wear::DWELL_TICK_MS));
+    }
+    if geometry_was_animating && !geometry_animating {
         // One settle commit refreshes the progress folio and scroll thumb after a virtual-clock
         // animation finishes (per-tick metric shifts stayed live-only).
+        changed = true;
+    }
+    if std::mem::take(&mut s.reader.wear.structure_changed) {
         changed = true;
     }
     let sig = gloss_render_signature(
@@ -1643,7 +1687,7 @@ pub fn poll(s: &mut ReaderState, t_sec: f64, tx: &mut Tx) -> bool {
 pub fn on_key(s: &mut ReaderState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if matches!(ev.key, Key::Escape) {
         // Layered Esc unwind: open glosses close first (folded reading workspace is preserved);
-        // once zero glosses are open, Esc unfolds all folded sections back to the quiet baseline.
+        // once zero glosses are open, Esc unfolds all folded sections; last, it leaves Skim Mode.
         if s.reader.has_glosses() || !s.reader.pipeline.gloss_state().entries().is_empty() {
             s.reader.close_all_glosses(tx);
             return true;
@@ -1652,7 +1696,19 @@ pub fn on_key(s: &mut ReaderState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.reader.unfold_all_folds(tx);
             return true;
         }
+        if s.reader.wear.skim {
+            s.reader.set_skim(false, tx);
+            return true;
+        }
         return false;
+    }
+    if matches!(&ev.key, Key::Text(k) if k.eq_ignore_ascii_case("s"))
+        && !(ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo)
+        && s.reader.error.is_none()
+    {
+        let on = !s.reader.wear.skim;
+        s.reader.set_skim(on, tx);
+        return true;
     }
     let viewport_h = {
         let m = s.reader.metrics.get();
@@ -2641,6 +2697,49 @@ fn error_view(error: &LoadError) -> El {
         )
 }
 
+/// Quiet `Skim` text toggle: muted ink when off, warm accent with a hairline underline when on.
+fn render_skim_toggle(on: bool) -> El {
+    let label = "Skim";
+    let color = if on { accent_ink() } else { secondary_ink() };
+    let mut span = Span::new(0, label.len()).color(color);
+    if on {
+        span = span.underline(color);
+    }
+    row()
+        .key("reader:topbar:skim")
+        .w(SKIM_W)
+        .h(18.0)
+        .items_center()
+        .justify_end()
+        .radius(3.0)
+        .cursor(Cursor::Pointer)
+        .role("button")
+        .label(if on { "Skim, on" } else { "Skim, off" })
+        .on_press(|st: &mut ReaderState, tx: &mut Tx| {
+            let on = !st.reader.wear.skim;
+            st.reader.set_skim(on, tx);
+        })
+        .child(
+            text(label)
+                .font(top_hint_font())
+                .color(color)
+                .spans(vec![span]),
+        )
+}
+
+/// The running head, shortened to the part before a colon when the full title does not fit.
+fn running_title_text(title: &str, width: f32) -> &str {
+    let fits = |t: &str| {
+        let caps = t.to_uppercase();
+        let tracking = HEADER_FONT_SIZE * HEADER_TRACKING_EM * caps.chars().count() as f32;
+        metrics::plex_sans_medium().measure_px(&caps, HEADER_FONT_SIZE) + tracking <= width - 1.0
+    };
+    match title.split_once(": ") {
+        Some((short, _)) if !fits(title) => short,
+        _ => title,
+    }
+}
+
 pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
     let view_started = Instant::now();
     let shell = &s.reader;
@@ -2667,11 +2766,10 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
     let progress_text = format!("{}%", progress_percent(shell.scroll_y, max_scroll));
     let progress_w = 44.0;
     let header_gap = 12.0;
-    let right_in_lane = (has_open_gloss || has_folds) && margin_mode;
-    let title_w = if right_in_lane {
+    let title_w = if margin_mode {
         (geom.column_w - header_gap - progress_w).max(80.0)
     } else {
-        let mut w = geom.column_w - header_gap - progress_w;
+        let mut w = geom.column_w - 2.0 * header_gap - progress_w - SKIM_W;
         if has_folds {
             w -= header_gap + UNFOLD_ALL_W;
         }
@@ -2681,9 +2779,9 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
         w.max(80.0)
     };
     let topbar_left = geom.page_pad;
-    let topbar_right = if right_in_lane {
-        // In wide mode the quiet Esc · Close action right-aligns to the outer edge of the
-        // margin lane, leaving the column-width running title completely untruncated.
+    let topbar_right = if margin_mode {
+        // In wide mode the quiet action cluster right-aligns to the outer edge of the margin
+        // lane, leaving the column-width running title completely untruncated.
         (win_w
             - (geom.page_pad + column_w + gloss::MARGIN_GUTTER + gloss::MARGIN_CARD_W))
             .max(0.0)
@@ -2704,7 +2802,7 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
         .label(shell.title.clone());
     if show_header_title {
         title_slot = title_slot.child(
-            text(shell.title.as_str())
+            text(running_title_text(&shell.title, title_w))
                 .key("reader:header:title")
                 .font(header_sans_font(500.0, 16.0).tracking(title_tracking))
                 .text_case(TextCase::Uppercase)
@@ -2727,8 +2825,9 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
                 .font_features([(*b"tnum", 1)])
                 .color(secondary_ink()),
         );
-    let topbar_right_el = if has_folds || has_open_gloss {
-        let mut right_group = row().gap(header_gap).items_center().child(progress_row);
+    // Conditional actions mount left of the folio, so the folio and `Skim` never move.
+    let topbar_right_el = {
+        let mut right_group = row().gap(header_gap).items_center();
         if has_folds {
             let unfold_color = if shell.hovered_unfold_all {
                 accent_ink()
@@ -2783,9 +2882,7 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
                 );
             right_group = right_group.child(reset_btn);
         }
-        right_group
-    } else {
-        progress_row
+        right_group.child(progress_row).child(render_skim_toggle(shell.wear.skim))
     };
 
     let topbar = row()
@@ -2904,6 +3001,15 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
                                 .block_builds
                                 .set(shell.perf.block_builds.get() + 1);
                             let block_el = render_block(shell, idx, block, effective_top, block_mb);
+                            let block_el = match shell.wear.block_opacity.get(idx) {
+                                Some(ink) => block_el.live_opacity(ink),
+                                None => block_el,
+                            };
+                            let block_el = block_el.on_hover_change(
+                                move |st: &mut ReaderState, inside: bool, tx: &mut Tx| {
+                                    st.reader.on_block_hover(idx, inside, tx);
+                                },
+                            );
                             block_el.on_layout_tx(
                                 move |st: &mut ReaderState, rect: [f32; 4], tx: &mut Tx| {
                                     st.reader.record_block_layout(idx, rect);
@@ -2975,6 +3081,15 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
                 prev_was_fold = true;
             }
         }
+    }
+
+    for (idx, cue) in &shell.wear.patina {
+        column = column.child(wear::render_cue(
+            format!("reader:wear:margin-patina:{idx}"),
+            cue,
+            wear::patina_color(),
+            1.0,
+        ));
     }
 
     let flow = col()
@@ -3101,6 +3216,15 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
         .on_press(|st: &mut ReaderState, tx: &mut Tx| {
             on_scrollbar_press(&mut st.reader, tx);
         });
+    // Wear marks come first so the thumb always paints over them.
+    for (idx, cue) in &shell.wear.rail {
+        rail = rail.child(wear::render_cue(
+            format!("reader:wear:rail-mark:{idx}"),
+            cue,
+            wear::rail_mark_color(),
+            0.0,
+        ));
+    }
     if thumb.offset > 0.01 {
         rail = rail.child(el().w(SCROLLBAR_W).h(thumb.offset));
     }
@@ -3127,6 +3251,10 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
         .fill(paper())
         .on_wheel(|st: &mut ReaderState, ev: WheelEvent, tx: &mut Tx| {
             on_wheel(&mut st.reader, ev, tx)
+        })
+        // Observing moves gives each one a frame, whose `poll` counts it as reading engagement.
+        .on_pointer_move_local(|_: &mut ReaderState, _: PointerEvent, tx: &mut Tx| {
+            tx.live_only();
         })
         .child(col().w_full().h_full().child(topbar).child(viewport))
         .child(scrollbar);
@@ -4672,5 +4800,389 @@ mod tests {
         assert!(rt.state.reader.pipeline.fold_state().folds().is_empty());
         assert_same_block_rects(&baseline, &block_rects(&rt));
         assert!(rt.elements().iter().all(|e| !e.text_cut));
+    }
+
+    fn block_ink(rt: &Runtime<ReaderState>, idx: usize) -> f32 {
+        let key = format!("reader:block:{idx}");
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key.as_str()))
+            .unwrap_or_else(|| panic!("missing {key}"))
+            .opacity
+    }
+
+    fn keys_with(rt: &Runtime<ReaderState>, prefix: &str) -> Vec<String> {
+        rt.elements()
+            .into_iter()
+            .filter_map(|e| e.key)
+            .filter(|k| k.starts_with(prefix))
+            .collect()
+    }
+
+    fn press_key(rt: &mut Runtime<ReaderState>, key: Key, mods: rune::Mods) -> bool {
+        let consumed = Rc::new(Cell::new(false));
+        let seen = consumed.clone();
+        rt.update(move |st, tx| {
+            seen.set(crate::scenes::on_key(st, &KeyEvent { key, mods }, tx));
+        });
+        rt.frame(1.0 / 60.0);
+        consumed.get()
+    }
+
+    fn press_s(rt: &mut Runtime<ReaderState>) {
+        assert!(press_key(rt, Key::Text("s".into()), rune::Mods::default()));
+    }
+
+    /// Reads for `seconds`, nudging the pointer every five so engagement never lapses.
+    fn read_actively(rt: &mut Runtime<ReaderState>, seconds: usize) {
+        for sec in 0..seconds {
+            if sec % 5 == 0 {
+                rt.pointer_move(1000.0 + (sec % 2) as f32, 500.0);
+            }
+            for _ in 0..10 {
+                rt.frame(0.1);
+            }
+        }
+    }
+
+    #[test]
+    fn structural_saliency_scores_real_markdown_blocks() {
+        let shell = ReaderShell::bundled();
+        let scores = &shell.wear.structural;
+        assert_eq!(scores.len(), shell.blocks.len());
+        for (idx, block) in shell.blocks.iter().enumerate() {
+            let cue = !shell.gloss_doc.cue_blocks[idx].is_empty();
+            let after_heading = idx > 0 && shell.blocks[idx - 1].heading_level().is_some();
+            let lead = after_heading && matches!(block.kind, BlockKind::Paragraph);
+            let structural =
+                matches!(block.kind, BlockKind::Heading(_) | BlockKind::Quote | BlockKind::Code);
+            let expected = if cue || lead || structural { 10_000 } else { 2_000 };
+            assert_eq!(scores[idx].0, expected, "block {idx}: {:?}", block.label);
+        }
+        for (idx, expected) in [(0, 10_000), (1, 10_000), (3, 10_000), (5, 10_000), (6, 2_000), (8, 10_000), (10, 2_000)] {
+            assert_eq!(scores[idx].0, expected, "sample block {idx}");
+        }
+        assert_eq!(ReaderShell::bundled().wear.structural, *scores, "scorer is deterministic");
+        // Lowest possible ink, for any score and any warmth.
+        for wear in [0, 250, 5_000, 10_000] {
+            let saliency = wear::warmed_saliency(wear::SALIENCY_ELABORATION, wear);
+            let ink = read_wear::compute_target_opacity(
+                wear::wear_config().min_opacity_bps,
+                Bps(10_000),
+                saliency,
+                false,
+            );
+            assert!((4_500..10_000).contains(&ink.0), "ink {} at wear {wear}", ink.0);
+        }
+    }
+
+    #[test]
+    fn skim_dims_elaboration_without_layout_shift_and_hover_restores() {
+        let mut rt = render_reader(ReaderShell::bundled(), (1280.0, 800.0));
+        settle(&mut rt, 4);
+        rt.wheel_event(WheelEvent::new(0.0, -500.0).at(1000.0, 420.0));
+        settle(&mut rt, 4);
+        let baseline = block_rects(&rt);
+        for idx in 0..rt.state.reader.blocks.len() {
+            assert_eq!(block_ink(&rt, idx), 1.0, "Skim is off at launch");
+        }
+        rt.click("reader:topbar:skim");
+        settle(&mut rt, 20);
+        assert_same_block_rects(&baseline, &block_rects(&rt));
+        for idx in 0..rt.state.reader.blocks.len() {
+            let expected = if rt.state.reader.wear.structural[idx].0 == 10_000 { 1.0 } else { 0.48 };
+            assert!((block_ink(&rt, idx) - expected).abs() < 0.001, "block {idx}: {}", block_ink(&rt, idx));
+        }
+
+        hover_key(&mut rt, "reader:block:6");
+        let mid = block_ink(&rt, 6);
+        assert!(mid > 0.48 && mid < 1.0, "restore must ease rather than snap: {mid}");
+        settle(&mut rt, 20);
+        assert_eq!(rt.state.reader.pipeline.wear_state().focused_block(), Some(6));
+        assert_eq!(block_ink(&rt, 6), 1.0);
+        assert!((block_ink(&rt, 10) - 0.48).abs() < 0.001, "neighbours stay dimmed");
+        assert_same_block_rects(&baseline, &block_rects(&rt));
+
+        rt.pointer_move(1000.0, 500.0);
+        settle(&mut rt, 20);
+        assert_eq!(rt.state.reader.pipeline.wear_state().focused_block(), None);
+        assert!((block_ink(&rt, 6) - 0.48).abs() < 0.001);
+
+        // Pressing S twice over a block: the block under the pointer is restored at once.
+        hover_key(&mut rt, "reader:block:6");
+        press_s(&mut rt);
+        settle(&mut rt, 20);
+        assert!((0..rt.state.reader.blocks.len()).all(|i| block_ink(&rt, i) == 1.0));
+        assert!(press_key(&mut rt, Key::Text("S".into()), rune::Mods { shift: true, ..Default::default() }));
+        settle(&mut rt, 20);
+        assert_eq!(block_ink(&rt, 6), 1.0);
+        assert!((block_ink(&rt, 10) - 0.48).abs() < 0.001);
+        for mods in [
+            rune::Mods { cmd: true, ctrl: true, ..Default::default() },
+            rune::Mods { alt: true, ..Default::default() },
+        ] {
+            assert!(!press_key(&mut rt, Key::Text("s".into()), mods));
+            assert!(rt.state.reader.wear.skim, "modified S must not toggle Skim");
+        }
+        assert!(rt.elements().iter().all(|e| !e.text_cut));
+    }
+
+    #[test]
+    fn open_gloss_keeps_its_dimmed_anchor_at_full_ink() {
+        let mut rt = render_reader(ReaderShell::bundled(), (1280.0, 800.0));
+        settle(&mut rt, 4);
+        // Cue-bearing blocks already score 10_000, so lower two to exercise the anchor rule.
+        rt.state.reader.wear.structural[1] = wear::SALIENCY_ELABORATION;
+        rt.state.reader.wear.structural[2] = wear::SALIENCY_ELABORATION;
+        press_s(&mut rt);
+        settle(&mut rt, 20);
+        assert!((block_ink(&rt, 1) - 0.48).abs() < 0.001);
+        rt.click("reader:cue:1:1");
+        rt.pointer_move(1000.0, 780.0);
+        settle(&mut rt, 24);
+        rt.click("reader:cue:2:2");
+        rt.pointer_move(1000.0, 780.0);
+        settle(&mut rt, 24);
+        assert_eq!((block_ink(&rt, 1), block_ink(&rt, 2)), (1.0, 1.0), "both anchors stay lit");
+        press_escape(&mut rt);
+        settle(&mut rt, 30);
+        assert!(rt.state.reader.wear.skim);
+        assert!((block_ink(&rt, 1) - 0.48).abs() < 0.001);
+        assert!((block_ink(&rt, 2) - 0.48).abs() < 0.001);
+    }
+
+    #[test]
+    fn layered_esc_turns_skim_off_last() {
+        let mut rt = render_reader(ReaderShell::bundled(), (1280.0, 800.0));
+        settle(&mut rt, 4);
+        press_s(&mut rt);
+        rt.click("reader:cue:4:2");
+        settle(&mut rt, 24);
+        click_fold_toggle(&mut rt, 3);
+        press_escape(&mut rt);
+        settle(&mut rt, 30);
+        assert!(!rt.state.reader.has_glosses());
+        assert!(rt.state.reader.has_active_folds() && rt.state.reader.wear.skim);
+        press_escape(&mut rt);
+        settle(&mut rt, 30);
+        assert!(!rt.state.reader.has_active_folds() && rt.state.reader.wear.skim);
+        press_escape(&mut rt);
+        settle(&mut rt, 30);
+        assert!(!rt.state.reader.wear.skim);
+        assert!((0..rt.state.reader.blocks.len()).all(|i| block_ink(&rt, i) == 1.0));
+        assert!(!press_key(&mut rt, Key::Escape, rune::Mods::default()), "quiet page ignores Esc");
+    }
+
+    #[test]
+    fn engagement_clock_counts_only_active_time() {
+        let mut clock = wear::EngagementClock::default();
+        assert_eq!(clock.advance(0.0, false, true), 0);
+        assert_eq!(clock.advance(5.0, false, true), 0, "no input yet: launch stays blank");
+        assert_eq!(clock.advance(6.0, true, true), 0, "time before the first input never counts");
+        assert_eq!(clock.advance(8.0, false, true), 2_000);
+        // One long sleep: only the part before the deadline counts, even though input ends it.
+        assert_eq!(clock.advance(100.0, true, true), 18_000);
+        assert_eq!(clock.advance(101.0, false, false), 0, "hidden windows are not being read");
+        assert!(clock.is_engaged(101.0) && !clock.is_engaged(120.0));
+        let total: u64 = (1..=60).map(|i| clock.advance(101.0 + f64::from(i) / 60.0, false, true)).sum();
+        assert!((999..=1_000).contains(&total), "sub-millisecond remainders carry: {total}");
+    }
+
+    #[test]
+    fn dwell_projects_marks_and_patina_then_stops_when_idle() {
+        let mut rt = render_reader(ReaderShell::bundled(), (1280.0, 800.0));
+        for _ in 0..100 {
+            rt.frame(0.1);
+        }
+        assert!(keys_with(&rt, "reader:wear:").is_empty(), "untouched launch stays blank");
+        rt.wheel_event(WheelEvent::new(0.0, -900.0).at(1000.0, 420.0));
+        settle(&mut rt, 4);
+        read_actively(&mut rt, 12);
+
+        let shell = &rt.state.reader;
+        let in_view = shell.blocks_in_view();
+        assert!(in_view.len() >= 3);
+        let read: Vec<u64> = (0..shell.blocks.len())
+            .map(|i| shell.pipeline.wear_state().read_ms(i).unwrap())
+            .collect();
+        for (idx, &ms) in read.iter().enumerate() {
+            if in_view.contains(&idx) {
+                assert!((11_500..=12_200).contains(&ms), "block {idx} dwelt {ms} ms");
+            } else {
+                assert_eq!(ms, 0, "off-screen block {idx} must not accumulate");
+            }
+        }
+        let rail = element_rect(&rt, "reader:scrollbar").unwrap();
+        let thumb = element_rect(&rt, "reader:scroll-thumb").unwrap();
+        for idx in &in_view {
+            let mark = element_rect(&rt, &format!("reader:wear:rail-mark:{idx}")).expect("rail mark");
+            assert!(mark[0] >= rail[0] - 0.01 && mark[0] + mark[2] <= rail[0] + rail[2] + 0.01);
+            assert!(
+                mark[1] >= thumb[1] - 12.0 && mark[1] + mark[3] <= thumb[1] + thumb[3] + 12.0,
+                "text on screen must mark the rail where the thumb is: {mark:?} vs {thumb:?}"
+            );
+        }
+        let order: Vec<String> = rt.elements().into_iter().filter_map(|e| e.key).collect();
+        let pos = |k: &str| order.iter().position(|o| o == k).unwrap();
+        assert!(
+            pos(&format!("reader:wear:rail-mark:{}", in_view[0])) < pos("reader:scroll-thumb"),
+            "marks paint behind the thumb"
+        );
+        let column = element_rect(&rt, "reader:column").unwrap();
+        for idx in &in_view {
+            let key = format!("reader:wear:margin-patina:{idx}");
+            if rt.state.reader.blocks[*idx].heading_level().is_some() {
+                assert!(element_rect(&rt, &key).is_none(), "headings keep their chevron gutter");
+                continue;
+            }
+            let hair = element_rect(&rt, &key).expect("patina");
+            let block = element_rect(&rt, &format!("reader:block:{idx}")).unwrap();
+            assert!((hair[2] - 2.0).abs() < 0.01);
+            assert!(column[0] - (hair[0] + hair[2]) >= 28.0 - 0.01, "clearance: {hair:?}");
+            assert!((hair[1] - block[1]).abs() < 0.05 && (hair[3] - block[3]).abs() < 0.05);
+            for toggle in rt.elements().into_iter().filter(|e| {
+                e.key.as_deref().is_some_and(|k| k.starts_with("reader:fold:toggle:"))
+            }) {
+                let t = toggle.rect;
+                let apart = hair[1] + hair[3] <= t[1] || hair[1] >= t[1] + t[3]
+                    || hair[0] + hair[2] <= t[0] || hair[0] >= t[0] + t[2];
+                assert!(apart, "patina {hair:?} meets chevron {t:?}");
+            }
+        }
+
+        // Let engagement lapse, then stay idle: nothing more accrues.
+        for _ in 0..220 {
+            rt.frame(0.1);
+        }
+        let lapsed = rt.state.reader.pipeline.wear_state().clone();
+        for _ in 0..300 {
+            rt.frame(0.1);
+        }
+        assert_eq!(*rt.state.reader.pipeline.wear_state(), lapsed, "idle adds zero wear");
+    }
+
+    #[test]
+    fn folding_reprojects_rail_marks_and_hides_folded_patina() {
+        let mut rt = render_reader(ReaderShell::bundled(), (1280.0, 800.0));
+        settle(&mut rt, 4);
+        rt.wheel_event(WheelEvent::new(0.0, -500.0).at(1000.0, 420.0));
+        settle(&mut rt, 4);
+        read_actively(&mut rt, 10);
+        let open = keys_with(&rt, "reader:wear:rail-mark:");
+        assert!(open.len() >= 4, "{open:?}");
+        click_fold_toggle(&mut rt, 3);
+        settle(&mut rt, 4);
+        let folded = keys_with(&rt, "reader:wear:rail-mark:");
+        assert!(folded.contains(&"reader:wear:rail-mark:3".to_string()), "{folded:?}");
+        assert!(folded.len() < open.len(), "a folded section shares one mark: {folded:?}");
+        assert!(keys_with(&rt, "reader:wear:margin-patina:").iter().all(|k| {
+            let idx: usize = k.rsplit(':').next().unwrap().parse().unwrap();
+            !(3..=12).contains(&idx)
+        }));
+        let rail = element_rect(&rt, "reader:scrollbar").unwrap();
+        let spine = element_rect(&rt, "reader:fold:spine:0").unwrap();
+        let mark = element_rect(&rt, "reader:wear:rail-mark:3").unwrap();
+        let m = rt.state.reader.metrics.get();
+        let expected = rail[1] + (spine[1] - TOPBAR_H + m.offset_y) / m.content_h * rail[3];
+        assert!((mark[1] - expected).abs() < 1.5, "mark {mark:?}, expected y {expected}");
+        rt.click("reader:topbar:unfold-all");
+        settle(&mut rt, 30);
+        let restored = keys_with(&rt, "reader:wear:rail-mark:");
+        assert!(open.iter().all(|k| restored.contains(k)), "{open:?} vs {restored:?}");
+    }
+
+    #[test]
+    fn studied_paragraph_stays_warmer_when_skim_turns_on() {
+        let mut rt = render_reader(ReaderShell::bundled(), (1280.0, 800.0));
+        settle(&mut rt, 4);
+        rt.wheel_event(WheelEvent::new(0.0, -500.0).at(1000.0, 420.0));
+        settle(&mut rt, 4);
+        read_actively(&mut rt, 15);
+        press_s(&mut rt);
+        settle(&mut rt, 20);
+        let studied = block_ink(&rt, 6);
+        assert!(studied > 0.55 && studied < 0.8, "studied paragraph: {studied}");
+        assert!((block_ink(&rt, 15) - 0.48).abs() < 0.001, "unread paragraph stays at the floor");
+        read_actively(&mut rt, 6);
+        assert_eq!(block_ink(&rt, 6), studied, "ink must not drift while skimming");
+    }
+
+    #[test]
+    fn narrow_skim_is_clean_and_running_title_never_cuts() {
+        for width in [520.0, 700.0, 760.0, 1000.0, 1120.0, 1280.0] {
+            let mut rt = render_reader(ReaderShell::bundled(), (width, 800.0));
+            settle(&mut rt, 4);
+            press_s(&mut rt);
+            rt.wheel_event(WheelEvent::new(0.0, -500.0).at(width * 0.5, 420.0));
+            settle(&mut rt, 4);
+            read_actively(&mut rt, 9);
+            assert!(element_rect(&rt, "reader:header:title").is_some());
+            for e in rt.elements() {
+                assert!(!e.text_cut, "{width}: cut {:?} {:?}", e.key, e.text);
+                assert!(e.rect[0] >= -0.05 && e.rect[0] + e.rect[2] <= width + 0.05, "{width}: {:?}", e.key);
+            }
+            let patina = keys_with(&rt, "reader:wear:margin-patina:");
+            assert_eq!(patina.is_empty(), width < 760.0, "{width}: {patina:?}");
+            assert!(!keys_with(&rt, "reader:wear:rail-mark:").is_empty());
+        }
+    }
+
+    #[test]
+    fn skim_and_wear_are_fast_bounded_and_linear() {
+        let mut rt = render_reader(ReaderShell::bundled(), (1280.0, 800.0));
+        rt.check_live_only(false);
+        settle(&mut rt, 4);
+        rt.wheel_event(WheelEvent::new(0.0, -500.0).at(1000.0, 420.0));
+        settle(&mut rt, 4);
+        let quiet_nodes = rt.elements().len();
+        let blocks = rt.state.reader.blocks.len();
+        let started = Instant::now();
+
+        rt.state.reader.perf.reset();
+        press_s(&mut rt);
+        settle(&mut rt, 20);
+        let p = &rt.state.reader.perf;
+        let toggle = (p.view_calls.get(), p.block_builds.get(), p.wear_step_ticks.get(), p.opacity_publishes.get());
+        assert!(toggle.0 <= 2, "one commit repaints the toggle: {toggle:?}");
+        assert!(toggle.2 >= 8 && toggle.3 > 0, "the fade must run on Live ticks: {toggle:?}");
+        let cost = (p.block_layout_cb.get(), p.measure_commits.get(), p.live_syncs.get());
+        assert_eq!((toggle.1, cost), (0, (0, 0, 0)), "ink fades never rebuild, measure, or lay out");
+
+        rt.state.reader.perf.reset();
+        for key in ["reader:block:5", "reader:block:6", "reader:block:8", "reader:block:6"] {
+            hover_key(&mut rt, key);
+            settle(&mut rt, 15);
+        }
+        let p = &rt.state.reader.perf;
+        let hover = (p.view_calls.get(), p.block_builds.get(), p.wear_step_ticks.get(), p.opacity_publishes.get());
+        assert_eq!((hover.0, hover.1), (0, 0), "hover is Live-only: {hover:?}");
+        assert!(hover.3 > 0);
+        assert_eq!((p.block_layout_cb.get(), p.measure_commits.get()), (0, 0));
+
+        rt.pointer_move(1000.0, 500.0);
+        rt.state.reader.perf.reset();
+        let mut frames = 0;
+        for sec in 0..12 {
+            if sec % 5 == 0 {
+                rt.pointer_move(1000.0 + sec as f32, 500.0);
+            }
+            settle(&mut rt, 60);
+            frames += 60;
+        }
+        let p = &rt.state.reader.perf;
+        let dwell = (p.view_calls.get(), p.block_builds.get(), p.wear_publishes.get(), p.gloss_steps.get());
+        let nodes = rt.elements().len();
+        eprintln!(
+            "M4PERF wall_ms={} blocks={blocks} toggle(view_calls,block_builds,fade_ticks,live_writes)={toggle:?} hover={hover:?} dwell(view_calls,block_builds,publishes,polls)={dwell:?} dwell_frames={frames} block_cb={} measure_commits={} nodes={nodes} (quiet {quiet_nodes})",
+            started.elapsed().as_millis(),
+            p.block_layout_cb.get(),
+            p.measure_commits.get(),
+        );
+        // Blocks may carry different hover dwell, so each can mount a mark and a hairline apart.
+        assert!(dwell.0 <= 12, "views only when cues mount: {dwell:?} over {frames} frames");
+        assert_eq!(dwell.1, 0, "dwell never rebuilds a block");
+        assert!(dwell.2 <= 80, "publications are quantized: {dwell:?}");
+        assert_eq!((p.block_layout_cb.get(), p.measure_commits.get()), (0, 0));
+        assert!(nodes <= quiet_nodes + 2 * blocks, "{nodes} vs quiet {quiet_nodes}");
     }
 }
