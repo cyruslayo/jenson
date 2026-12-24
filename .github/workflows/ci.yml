@@ -724,12 +724,15 @@ jobs:
           $m3fcol = Find-Rect $m3f "reader:column"
           $m3spine = Find-Rect $m3f "reader:fold:spine:0"
           if ([Math]::Abs($m3spine[0] - $m3fcol[0]) -gt 0.05 -or [Math]::Abs($m3spine[2] - 660.0) -gt 0.05) { throw "ui_m3_section_folded spine must align to the 660px prose measure: $($m3spine -join ',')" }
-          if ([Math]::Abs($m3spine[3] - 64.0) -gt 0.05) { throw "ui_m3_section_folded spine height must settle at 64px, got $($m3spine[3])" }
+          if ([Math]::Abs($m3spine[3] - 80.0) -gt 0.05) { throw "ui_m3_section_folded spine height must settle at 80px, got $($m3spine[3])" }
+          $m3surface = Find-Rect $m3f "reader:fold:spine:surface:0"
+          if ([Math]::Abs($m3surface[2] - 660.0) -gt 0.05 -or [Math]::Abs($m3surface[3] - 40.0) -gt 0.05) { throw "ui_m3_section_folded spine surface must be 660x40, got $($m3surface -join ',')" }
           foreach ($k in 3..12) { if (Has-Key $m3f "reader:block:$k") { throw "ui_m3_section_folded block $k must be absorbed into the fold spine" } }
           $m3q13 = Find-Rect $m3q "reader:block:13"
           $m3f13 = Find-Rect $m3f "reader:block:13"
           if ($m3f13[1] -ge $m3q13[1]) { throw "ui_m3_section_folded subsequent H2 must pull upward into view: $($m3q13[1]) -> $($m3f13[1])" }
           if (($m3spine[1] + $m3spine[3]) -gt ($m3f13[1] + 0.05)) { throw "ui_m3_section_folded spine overlaps the subsequent H2: spine bottom $($m3spine[1] + $m3spine[3]), H2 top $($m3f13[1])" }
+          if ([Math]::Abs(($m3f13[1] - ($m3surface[1] + $m3surface[3])) - 28.0) -gt 0.05) { throw "ui_m3_section_folded next H2 must sit one 28px baseline below the spine surface, got $($m3f13[1] - ($m3surface[1] + $m3surface[3]))" }
           if (-not (Has-Key $m3f "reader:topbar:unfold-all")) { throw "ui_m3_section_folded must mount the conditional Unfold All action" }
           if (Has-Key $m3f "reader:topbar:reset") { throw "ui_m3_section_folded must not mount Esc Close without open glosses" }
           if (Has-Key $m3f "reader:fold:peek:0") { throw "ui_m3_section_folded must not mount a peek card without spine hover" }
@@ -793,6 +796,10 @@ jobs:
           if (-not (Has-Key $m3n "reader:topbar:unfold-all")) { throw "ui_m3_narrow_fold must mount Unfold All while folded" }
           $m3nspine = Find-Rect $m3n "reader:fold:spine:0"
           if ([Math]::Abs($m3nspine[2] - 660.0) -gt 0.05) { throw "ui_m3_narrow_fold spine must keep the 660px prose measure, got $($m3nspine[2])" }
+          if ([Math]::Abs($m3nspine[3] - 80.0) -gt 0.05) { throw "ui_m3_narrow_fold spine height must settle at 80px, got $($m3nspine[3])" }
+          $m3nsurface = Find-Rect $m3n "reader:fold:spine:surface:0"
+          $m3n13 = Find-Rect $m3n "reader:block:13"
+          if ([Math]::Abs(($m3n13[1] - ($m3nsurface[1] + $m3nsurface[3])) - 28.0) -gt 0.05) { throw "ui_m3_narrow_fold next H2 must sit one 28px baseline below the spine surface, got $($m3n13[1] - ($m3nsurface[1] + $m3nsurface[3]))" }
           if (@($m3n.elements | Where-Object { $_.key -eq "reader:fold:spine:0" }).Count -ne 1) { throw "ui_m3_narrow_fold expected exactly one fold spine" }
 
           $m3ne = Read-Tree "verification/out/ui_m3_narrow_fold_and_esc.tree.json"

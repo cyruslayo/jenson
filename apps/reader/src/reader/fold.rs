@@ -10,6 +10,8 @@ use super::metrics::source_serif_regular;
 
 /// Maximum source characters read for a fold-spine hover peek excerpt.
 const PEEK_MAX_CHARS: usize = 220;
+/// True ELLIPSIS glyph (U+2026), never three ASCII periods.
+const PEEK_ELLIPSIS: char = '\u{2026}';
 
 /// A collapsible Markdown section anchored at heading block `heading_index`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -265,12 +267,12 @@ pub fn peek_excerpt(
     if truncated {
         loop {
             if lines.is_empty() {
-                lines.push("…".to_string());
+                lines.push(PEEK_ELLIPSIS.to_string());
                 break;
             }
             let last_idx = lines.len() - 1;
             let trimmed = lines[last_idx].trim_end().to_string();
-            let trial = format!("{trimmed}…");
+            let trial = format!("{trimmed}{PEEK_ELLIPSIS}");
             if metrics.measure_px(&trial, size) <= max_width {
                 lines[last_idx] = trial;
                 break;
@@ -280,7 +282,7 @@ pub fn peek_excerpt(
             } else if lines.len() > 1 {
                 lines.pop();
             } else {
-                lines[last_idx] = "…".to_string();
+                lines[last_idx] = PEEK_ELLIPSIS.to_string();
                 break;
             }
         }
@@ -345,7 +347,11 @@ mod tests {
         let sections = extract_section_ranges(&blocks);
         let (text, lines) = peek_excerpt(&blocks, &sections[0], 14.0, 264.0, 3);
         assert!(text.starts_with("Reading is an act of construction."));
-        assert!(text.ends_with('…'), "truncated peek must ellipsize cleanly: {text:?}");
+        assert!(
+            text.ends_with(PEEK_ELLIPSIS),
+            "truncated peek must end in true U+2026 ellipsis: {text:?}"
+        );
+        assert!(!text.contains("..."), "peek must never use three ASCII periods: {text:?}");
         assert!((1..=3).contains(&lines), "peek lines must stay within 3: {lines}");
         let metrics = source_serif_regular();
         assert!(

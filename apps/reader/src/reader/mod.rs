@@ -104,12 +104,15 @@ pub const TOP_HINT_W: f32 = 76.0;
 pub const CUE_LINE_H: f32 = 28.0;
 /// Virtual-clock collapse/expand duration for section folds in milliseconds.
 pub const FOLD_ANIM_MS: u64 = 180;
-/// Collapsed fold-segment height: 12 px breathing above and below a 40 px spine surface.
-pub const FOLD_COLLAPSED_H: f32 = 64.0;
+/// Collapsed fold-segment height: 12 px breathing above and one 28 px Bringhurst baseline unit
+/// below a 40 px spine surface, separating the bar cleanly from the next heading.
+pub const FOLD_COLLAPSED_H: f32 = FOLD_SURFACE_BREATH + FOLD_SURFACE_H + FOLD_BOTTOM_BREATH;
 /// Height of the editorial fold spine surface itself.
 pub const FOLD_SURFACE_H: f32 = 40.0;
-/// Vertical breathing inside a folded segment above and below the spine surface.
+/// Vertical breathing inside a folded segment above the spine surface.
 pub const FOLD_SURFACE_BREATH: f32 = 12.0;
+/// Vertical breathing below the spine surface: one baseline unit of Bringhurst rhythm.
+pub const FOLD_BOTTOM_BREATH: f32 = 28.0;
 /// Horizontal offset of the quiet heading chevron from the 660 px prose axis.
 pub const FOLD_GUTTER_OFFSET: f32 = 20.0;
 /// Side of the invisible left-gutter chevron hit target.
@@ -473,8 +476,8 @@ pub fn gloss_config(margin_mode: bool) -> GlossConfig {
     }
 }
 
-/// `doc-fold` configuration: one calm collapsed spine (64 px segment: 40 px surface plus 12 px
-/// breathing above and below) per folded section, independent of section length.
+/// `doc-fold` configuration: one calm collapsed spine (80 px segment: 40 px surface, 12 px
+/// breathing above, and a 28 px baseline unit below) per folded section, independent of length.
 pub fn fold_config() -> FoldConfig {
     FoldConfig {
         viewport_height: SubPx::from_px(1_000_000),
@@ -4427,8 +4430,13 @@ mod tests {
             "spine surface must be 660x40: {surface:?}"
         );
         assert!(
-            (next_h2[1] - (surface[1] + surface[3]) - 12.0).abs() < 0.05,
-            "next H2 must sit 12px below the spine surface hairline: surface bottom {}, H2 top {}",
+            (spine[3] - FOLD_COLLAPSED_H).abs() < 0.05,
+            "collapsed spine segment must settle at {FOLD_COLLAPSED_H}px, got {}",
+            spine[3]
+        );
+        assert!(
+            (next_h2[1] - (surface[1] + surface[3]) - FOLD_BOTTOM_BREATH).abs() < 0.05,
+            "next H2 must sit one {FOLD_BOTTOM_BREATH}px baseline below the spine surface hairline: surface bottom {}, H2 top {}",
             surface[1] + surface[3],
             next_h2[1]
         );
