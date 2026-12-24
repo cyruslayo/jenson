@@ -158,7 +158,7 @@ jobs:
         with:
           shared-key: rune-headless-windows
           cache-on-failure: true
-      - name: Run Rune headless smoke, fold, gloss, pipeline, saliency, and ui-m1 through ui-m4 shell captures
+      - name: Run Rune headless smoke, fold, gloss, pipeline, saliency, and ui-m1 through ui-m5 shell captures
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path verification/out | Out-Null
@@ -214,6 +214,13 @@ jobs:
           cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --script verification/fixtures/ui_m4_narrow_skim.script.json --tree verification/out/ui_m4_narrow_baseline.tree.json --at 0.25 --size 760x800
           cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --script verification/fixtures/ui_m4_narrow_skim.script.json --snap verification/out/ui_m4_narrow_skim.png --tree verification/out/ui_m4_narrow_skim.tree.json --at 0.9 --size 760x800
           cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --script verification/fixtures/ui_m4_narrow_skim_and_esc.script.json --snap verification/out/ui_m4_narrow_skim_and_esc.png --tree verification/out/ui_m4_narrow_skim_and_esc.tree.json --at 1.6 --size 760x800
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --script verification/fixtures/ui_m5_baseline.script.json --snap verification/out/ui_m5_baseline.png --tree verification/out/ui_m5_baseline.tree.json --at 2.0 --size 1280x800
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --script verification/fixtures/ui_m5_selection_toolbar.script.json --snap verification/out/ui_m5_selection_toolbar.png --tree verification/out/ui_m5_selection_toolbar.tree.json --at 1.4 --size 1280x800
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --script verification/fixtures/ui_m5_highlight.script.json --snap verification/out/ui_m5_highlight.png --tree verification/out/ui_m5_highlight.tree.json --at 2.0 --size 1280x800
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --script verification/fixtures/ui_m5_focus.script.json --snap verification/out/ui_m5_focus.png --tree verification/out/ui_m5_focus.tree.json --at 2.3 --size 1280x800
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --script verification/fixtures/ui_m5_baseline.script.json --snap verification/out/ui_m5_narrow_baseline.png --tree verification/out/ui_m5_narrow_baseline.tree.json --at 2.0 --size 760x800
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --script verification/fixtures/ui_m5_narrow_highlight.script.json --snap verification/out/ui_m5_narrow_highlight.png --tree verification/out/ui_m5_narrow_highlight.tree.json --at 2.0 --size 760x800
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --script verification/fixtures/ui_m5_narrow_highlight_and_esc.script.json --snap verification/out/ui_m5_narrow_highlight_and_esc.png --tree verification/out/ui_m5_narrow_highlight_and_esc.tree.json --at 2.8 --size 760x800
 
           $expected = @(
             "m0_smoke.png", "m0_smoke.json", "scene_fold.png", "scene_fold.json",
@@ -259,7 +266,14 @@ jobs:
             "ui_m4_wear_marks.png", "ui_m4_wear_marks.tree.json",
             "ui_m4_narrow_baseline.tree.json",
             "ui_m4_narrow_skim.png", "ui_m4_narrow_skim.tree.json",
-            "ui_m4_narrow_skim_and_esc.png", "ui_m4_narrow_skim_and_esc.tree.json"
+            "ui_m4_narrow_skim_and_esc.png", "ui_m4_narrow_skim_and_esc.tree.json",
+            "ui_m5_baseline.png", "ui_m5_baseline.tree.json",
+            "ui_m5_selection_toolbar.png", "ui_m5_selection_toolbar.tree.json",
+            "ui_m5_highlight.png", "ui_m5_highlight.tree.json",
+            "ui_m5_focus.png", "ui_m5_focus.tree.json",
+            "ui_m5_narrow_baseline.png", "ui_m5_narrow_baseline.tree.json",
+            "ui_m5_narrow_highlight.png", "ui_m5_narrow_highlight.tree.json",
+            "ui_m5_narrow_highlight_and_esc.png", "ui_m5_narrow_highlight_and_esc.tree.json"
           )
           foreach ($f in $expected) {
             $p = "verification/out/$f"
@@ -916,6 +930,59 @@ jobs:
           Assert-Clean $m4e "ui_m4_narrow_skim_and_esc" 760.0
           Assert-Full-Ink $m4e "ui_m4_narrow_skim_and_esc"
           Assert-No-Shift $m4nb $m4e "ui_m4_narrow_skim_and_esc"
+
+          function Assert-Highlight($Tree, [string]$Name) {
+            $wash = Find-Rect $Tree "reader:highlight:0:9"
+            $cue = Find-Rect $Tree "reader:cue:9:1001"
+            if ($cue[0] -lt $wash[0] -or ($cue[0] + $cue[2]) -gt ($wash[0] + $wash[2]) -or [Math]::Abs($cue[1] - $wash[1]) -gt 1.0) { throw "$Name highlight must run across the theta cue" }
+            if (Has-Key-Prefix $Tree "reader:selection:") { throw "$Name must put the selection toolbar away" }
+            if (Has-Key-Prefix $Tree "reader:gloss:") { throw "$Name drag must not open a gloss" }
+            $null = Find-Rect $Tree "reader:topbar:focus"
+          }
+          foreach ($t in @($wide, $m4s, $m4e)) {
+            if ((Has-Key-Prefix $t "reader:selection:") -or (Has-Key-Prefix $t "reader:highlight:") -or (Has-Key $t "reader:topbar:focus") -or (Has-Key $t "reader:topbar:status")) { throw "no highlight or Focus chrome may show before a highlight exists" }
+          }
+          $m5b = Read-Tree "verification/out/ui_m5_baseline.tree.json"
+          $m5t = Read-Tree "verification/out/ui_m5_selection_toolbar.tree.json"
+          Assert-Clean $m5t "ui_m5_selection_toolbar" 1280.0
+          Assert-No-Shift $m5b $m5t "ui_m5_selection_toolbar"
+          $m5bar = Find-Rect $m5t "reader:selection:toolbar"
+          $null = Find-Rect $m5t "reader:selection:highlight"
+          if ($m5bar[0] -lt 0 -or ($m5bar[0] + $m5bar[2]) -gt 1268 -or $m5bar[1] -lt 40 -or ($m5bar[1] + $m5bar[3]) -gt 515.5) { throw "ui_m5_selection_toolbar must sit in the window above the selection, got $m5bar" }
+          if ((Has-Key-Prefix $m5t "reader:highlight:") -or (Has-Key $m5t "reader:topbar:focus")) { throw "ui_m5_selection_toolbar must not highlight by itself" }
+
+          $m5h = Read-Tree "verification/out/ui_m5_highlight.tree.json"
+          Assert-Clean $m5h "ui_m5_highlight" 1280.0
+          Assert-No-Shift $m5b $m5h "ui_m5_highlight"
+          Assert-Highlight $m5h "ui_m5_highlight"
+          foreach ($k in @("reader:topbar:skim", "reader:topbar:progress")) {
+            if ((Has-Key $m5b $k) -and [Math]::Abs((Find-Rect $m5b $k)[0] - (Find-Rect $m5h $k)[0]) -gt 0.01) { throw "ui_m5_highlight must not move $k" }
+          }
+
+          $m5f = Read-Tree "verification/out/ui_m5_focus.tree.json"
+          Assert-Clean $m5f "ui_m5_focus" 1280.0
+          Assert-Highlight $m5f "ui_m5_focus"
+          $m5open = @($m5f.elements | Where-Object { $_.key -match '^reader:text:\d+$' } | ForEach-Object { [int]($_.key -replace '\D', '') } | Sort-Object)
+          if (($m5open -join ',') -ne '0,3,7,9') { throw "ui_m5_focus must keep the title, both headings, and the highlight open, got $($m5open -join ',')" }
+          $m5spines = @($m5f.elements | Where-Object { $_.key -match '^reader:fold:spine:\d+$' })
+          if ($m5spines.Count -ne 4) { throw "ui_m5_focus expected four spines, got $($m5spines.Count)" }
+
+          $m5nb = Read-Tree "verification/out/ui_m5_narrow_baseline.tree.json"
+          $m5n = Read-Tree "verification/out/ui_m5_narrow_highlight.tree.json"
+          Assert-Clean $m5n "ui_m5_narrow_highlight" 760.0
+          Assert-No-Shift $m5nb $m5n "ui_m5_narrow_highlight"
+          Assert-Highlight $m5n "ui_m5_narrow_highlight"
+          $m5e = Read-Tree "verification/out/ui_m5_narrow_highlight_and_esc.tree.json"
+          Assert-Clean $m5e "ui_m5_narrow_highlight_and_esc" 760.0
+          Assert-Highlight $m5e "ui_m5_narrow_highlight_and_esc"
+          if ((Has-Key-Prefix $m5e "reader:fold:spine:") -or (Has-Key $m5e "reader:topbar:unfold-all")) { throw "ui_m5_narrow_highlight_and_esc must unfold the page" }
+          $m5at = Find-Rect $m5e "reader:block:9"
+          if ($m5at[1] -lt 40 -or ($m5at[1] + $m5at[3]) -gt 800) { throw "ui_m5_narrow_highlight_and_esc must keep the highlight on screen, got $m5at" }
+          $m5dy = (Find-Rect $m5e "reader:block:9")[1] - (Find-Rect $m5nb "reader:block:9")[1]
+          foreach ($b in @($m5nb.elements | Where-Object { $_.key -match '^reader:block:\d+$' })) {
+            $r = Find-Rect $m5e $b.key
+            if ([Math]::Abs($r[1] - $b.rect[1] - $m5dy) -gt 0.01 -or [Math]::Abs($r[3] - $b.rect[3]) -gt 0.01) { throw "ui_m5_narrow_highlight_and_esc must restore $($b.key)" }
+          }
 
       - name: Upload headless artifacts
         if: always()
