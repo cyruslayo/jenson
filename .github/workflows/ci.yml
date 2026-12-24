@@ -898,7 +898,7 @@ jobs:
           foreach ($h in $m4hairs) {
             $block = Find-Rect $m4w ($h.key -replace 'wear:margin-patina', 'block')
             if ([Math]::Abs($h.rect[2] - 2.0) -gt 0.01) { throw "$($h.key) must be 2px wide" }
-            if (($m4col[0] - ($h.rect[0] + $h.rect[2])) -lt 27.99) { throw "$($h.key) must clear the prose axis by 28px" }
+            if (($m4col[0] - ($h.rect[0] + $h.rect[2])) -lt 33.99) { throw "$($h.key) must clear the prose axis and hanging list markers by 34px" }
             if ([Math]::Abs($h.rect[1] - $block[1]) -gt 0.05 -or [Math]::Abs($h.rect[3] - $block[3]) -gt 0.05) { throw "$($h.key) must span its block" }
             if ($h.opacity -le 0 -or $h.opacity -gt 0.651) { throw "$($h.key) opacity out of range: $($h.opacity)" }
             foreach ($t in $m4toggles) {

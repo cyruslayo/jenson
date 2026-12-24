@@ -1637,9 +1637,7 @@ pub fn poll(s: &mut ReaderState, t_sec: f64, tx: &mut Tx) -> bool {
         s.reader.perf.wear_step_ticks.set(s.reader.perf.wear_step_ticks.get() + 1);
         s.reader.publish_block_opacity();
     }
-    if engaged_ms > 0 {
-        s.reader.publish_wear_if_changed();
-    }
+    s.reader.publish_wear_if_changed();
     if animating {
         tx.wake_after(Duration::ZERO);
     }
@@ -3092,11 +3090,16 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
         ));
     }
 
+    let gutter = if win_w >= wear::PATINA_MIN_WIDTH {
+        wear::PATINA_GUTTER
+    } else {
+        FOLD_GUTTER_STRIP
+    };
     let flow = col()
         .key("reader:flow")
-        .w(column_w + FOLD_GUTTER_STRIP)
-        .ml(-FOLD_GUTTER_STRIP)
-        .pl(FOLD_GUTTER_STRIP)
+        .w(column_w + gutter)
+        .ml(-gutter)
+        .pl(gutter)
         .gap(0.0)
         .clip_x()
         .instant_changes()
@@ -5038,7 +5041,7 @@ mod tests {
             let hair = element_rect(&rt, &key).expect("patina");
             let block = element_rect(&rt, &format!("reader:block:{idx}")).unwrap();
             assert!((hair[2] - 2.0).abs() < 0.01);
-            assert!(column[0] - (hair[0] + hair[2]) >= 28.0 - 0.01, "clearance: {hair:?}");
+            assert!(column[0] - (hair[0] + hair[2]) >= 34.0 - 0.01, "clearance: {hair:?}");
             assert!((hair[1] - block[1]).abs() < 0.05 && (hair[3] - block[3]).abs() < 0.05);
             for toggle in rt.elements().into_iter().filter(|e| {
                 e.key.as_deref().is_some_and(|k| k.starts_with("reader:fold:toggle:"))
@@ -5184,5 +5187,63 @@ mod tests {
         assert!(dwell.2 <= 80, "publications are quantized: {dwell:?}");
         assert_eq!((p.block_layout_cb.get(), p.measure_commits.get()), (0, 0));
         assert!(nodes <= quiet_nodes + 2 * blocks, "{nodes} vs quiet {quiet_nodes}");
+    }
+
+    #[test]
+    fn patina_clears_wide_hanging_list_markers() {
+        let source: String = std::iter::once("# Title\n\n".to_string())
+            .chain((1..=120).map(|i| format!("{i}. Item number {i}\n")))
+            .collect();
+        let mut rt = render_reader(ReaderShell::from_source(&source, "list.md"), (1280.0, 800.0));
+        settle(&mut rt, 4);
+        for dy in [0.0, -9_999.0] {
+            rt.wheel_event(WheelEvent::new(0.0, dy).at(1000.0, 420.0));
+            read_actively(&mut rt, 9);
+        }
+        let column = element_rect(&rt, "reader:column").unwrap();
+        for item in [10, 118] {
+            let hair = element_rect(&rt, &format!("reader:wear:margin-patina:{item}")).expect("patina");
+            let marker = marker_advance_px(&format!("{item}."));
+            let marker_left = column[0] - LIST_MARKER_INDENT.min(LIST_MARKER_GAP + marker);
+            assert!(hair[0] + hair[2] <= marker_left, "item {item}: {hair:?} vs marker at {marker_left}");
+        }
+    }
+
+    #[test]
+    fn rail_marks_follow_a_height_only_resize_while_idle() {
+        let mut rt = render_reader(ReaderShell::bundled(), (1280.0, 800.0));
+        settle(&mut rt, 4);
+        rt.wheel_event(WheelEvent::new(0.0, -9_999.0).at(1000.0, 420.0));
+        read_actively(&mut rt, 6);
+        for _ in 0..250 {
+            rt.frame(0.1);
+        }
+        let marks = keys_with(&rt, "reader:wear:rail-mark:");
+        assert!(!marks.is_empty());
+        rt.set_viewport((1280.0, 500.0), 1.0);
+        settle(&mut rt, 6);
+        let rail = element_rect(&rt, "reader:scrollbar").unwrap();
+        assert!((rail[3] - 460.0).abs() < 0.05);
+        for key in marks {
+            let mark = element_rect(&rt, &key).unwrap();
+            assert!(mark[1] + mark[3] <= rail[1] + rail[3] + 0.01, "{key} {mark:?} leaves {rail:?}");
+        }
+    }
+
+    #[test]
+    fn moving_the_pointer_over_prose_keeps_dwell_alive() {
+        let mut rt = render_reader(ReaderShell::bundled(), (1280.0, 800.0));
+        settle(&mut rt, 4);
+        let block = element_rect(&rt, "reader:block:1").unwrap();
+        for sec in 0..35 {
+            if sec % 10 == 0 {
+                rt.pointer_move(block[0] + 100.0 + sec as f32, block[1] + 40.0);
+            }
+            for _ in 0..10 {
+                rt.frame(0.1);
+            }
+        }
+        let ms = rt.state.reader.pipeline.wear_state().read_ms(1).unwrap();
+        assert!((34_000..=35_100).contains(&ms), "moves inside one paragraph must count: {ms}");
     }
 }

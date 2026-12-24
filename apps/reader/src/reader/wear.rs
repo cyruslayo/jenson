@@ -37,8 +37,11 @@ pub const RAIL_THRESHOLD_BPS: u16 = 1_000;
 pub const PATINA_THRESHOLD_BPS: u16 = 2_000;
 pub const RAIL_MARK_MIN_H: f32 = 3.0;
 pub const PATINA_W: f32 = 2.0;
-/// Clear distance between the prose axis and the patina's right edge.
-pub const PATINA_CLEARANCE: f32 = 28.0;
+/// Clear distance between the prose axis and the patina's right edge. Hanging list markers reach
+/// 30 px left of the axis (`10.` and wider) and fold chevrons 32 px, so this clears both.
+pub const PATINA_CLEARANCE: f32 = 34.0;
+/// Left gutter kept unclipped beside the column where patina is shown.
+pub const PATINA_GUTTER: f32 = 40.0;
 pub const PATINA_MAX_OPACITY: f32 = 0.65;
 /// Patina is omitted below this viewport width.
 pub const PATINA_MIN_WIDTH: f32 = 760.0;
@@ -162,6 +165,8 @@ pub struct WearUi {
     pub patina: BTreeMap<usize, WearCue>,
     geometry: Vec<BlockGeometry>,
     published_wear: Vec<u16>,
+    /// Viewport height the rail marks were last scaled to.
+    published_viewport_h: f32,
     /// Set when a rail mark or hairline mounts or unmounts; the next poll commits one view.
     pub structure_changed: bool,
     /// Whether the last poll left an animation running.
@@ -369,9 +374,10 @@ impl ReaderShell {
         }
     }
 
-    /// Republishes cues when some block's quantized wear moved on since the last publication.
+    /// Republishes cues when the rail was resized or some block's quantized wear moved on.
     pub fn publish_wear_if_changed(&mut self) {
-        let moved = self
+        let resized = self.metrics.get().viewport_h != self.wear.published_viewport_h;
+        let moved = resized || self
             .pipeline
             .wear_state()
             .styles()
@@ -395,6 +401,7 @@ impl ReaderShell {
         let perf = &self.perf.wear_publishes;
         perf.set(perf.get() + 1);
 
+        self.wear.published_viewport_h = self.metrics.get().viewport_h;
         let origin = self.gloss_blocks[0].y0.0.to_f32_px();
         self.wear.geometry = block_geometry(&layout, origin);
         self.wear.published_wear = layout
