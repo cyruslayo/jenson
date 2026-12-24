@@ -380,6 +380,7 @@ dependencies = [
 name = "reader"
 version = "0.1.0"
 dependencies = [
+ "bolero",
  "core-units",
  "doc-fold",
  "doc-ingest",

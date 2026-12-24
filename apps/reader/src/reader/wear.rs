@@ -14,7 +14,7 @@ use rune::{Color, El, Live, Tx, el};
 
 use super::gloss::GlossDocument;
 use super::markdown::{Block, BlockKind};
-use super::{BOTTOM_PADDING, ReaderShell, SCROLLBAR_W, block_margins, pipeline_config};
+use super::{ReaderShell, SCROLLBAR_W, pipeline_config};
 
 /// Blocks that keep full ink in Skim Mode.
 pub const SALIENCY_HIGH: Bps = Bps(10_000);
@@ -283,13 +283,14 @@ impl ReaderShell {
         tx.live_only();
     }
 
-    /// Feeds saliency and focus to `read-wear`, committing only what differs. Anchors of open
-    /// glosses are lifted through saliency because `read-wear` has a single focus slot and more
+    /// Feeds saliency and focus to `read-wear`, committing only what differs. Highlighted blocks
+    /// and anchors of open glosses are lifted through saliency because `read-wear` has a single focus slot and more
     /// than one gloss can be open.
     pub fn sync_skim_inputs(&mut self) {
         if self.wear.skim {
+            let highlighted = self.highlights.blocks();
             for idx in 0..self.wear.structural.len() {
-                let anchored = self
+                let anchored = highlighted.contains(&idx) || self
                     .pipeline
                     .gloss_state()
                     .entries()
@@ -349,6 +350,32 @@ impl ReaderShell {
                     dt: Millis(ms),
                 });
             }
+        }
+    }
+
+    /// Takes over reading time and Skim Mode after a reload. `same_text` names the old block each
+    /// new one is an unchanged copy of.
+    pub fn carry_wear_from(&mut self, old: &Self, same_text: &[Option<usize>]) {
+        for (block_index, from) in same_text.iter().enumerate() {
+            let Some(from) = *from else { continue };
+            if let Some(ms) = old.pipeline.wear_state().read_ms(from).filter(|&ms| ms > 0) {
+                self.commit_wear(WearOp::RecordDwell {
+                    block_index,
+                    dt: Millis(ms),
+                });
+            }
+            if let Some(&warmth) = old.wear.warmth.get(from) {
+                self.wear.warmth[block_index] = warmth;
+            }
+        }
+        self.wear.clock = old.wear.clock;
+        self.wear.skim = old.wear.skim;
+        if self.wear.skim {
+            self.commit_wear(WearOp::SetModulationStrength(Bps(10_000)));
+            self.sync_skim_inputs();
+            // The page was already dimmed, so do not fade it again.
+            let _ = self.pipeline.step(Millis(u64::from(u32::MAX)));
+            self.publish_block_opacity();
         }
     }
 
@@ -431,8 +458,7 @@ impl ReaderShell {
         if track <= 0.0 || total <= 0.0 {
             return wanted;
         }
-        let tail = self.blocks.last().map_or(0.0, |b| block_margins(&b.kind).1) + BOTTOM_PADDING;
-        let content = (origin + total + tail).max(track);
+        let content = self.content_height(layout).max(track);
         let mut bands: BTreeMap<usize, (f32, f32, u16)> = BTreeMap::new();
         for mark in layout.scrollbar_marks() {
             let key = layout

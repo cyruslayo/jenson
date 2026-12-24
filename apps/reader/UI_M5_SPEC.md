@@ -26,6 +26,7 @@ Add pure helpers in `apps/reader/src/reader/highlight.rs`:
 
 * `displayed_to_authored(range, concealed, marker_len) -> Option<Range<usize>>`, returning offsets into `Block.text`.
 * When an endpoint touches a concealed cue, the start maps **after** it and the end maps **before** it. A cue is included only when the selection extends past both sides of it.
+* When a selection continues into another block, the shared edge counts as passed: a citation ending the first paragraph is included.
 * A selection covering only a list marker or only a cue returns `None`.
 * `TextHighlight` ranges on a list item add `marker_len` back.
 
@@ -55,15 +56,15 @@ Use `Block.text` for every `span-anchor` call, never `Block.label`.
 
 * Draw with `El::text_highlight(TextHighlight::new(range, color))`. It only affects paint, so line breaks and block heights must not change.
 * Do **not** use `Span::bg`, `Span::underline`, or `SpanBox`, which can affect layout.
-* Color: soft ochre `#EBCB7A` at about `0.45` alpha, `2 px` radius. Text stays full ink and must keep WCAG AA contrast.
-* **Paint cues inside a highlight yourself.** `TextHighlight` skips the inline cue slot and rounds the corners on both sides, leaving a visible hole around `θ`. Give the cue the same wash at the same height, with no gap or rounded corners where they meet.
+* Color: soft ochre `#EBCB7A` at `0.45` alpha over paper, pre-mixed to opaque `#F3E3BC`. Square ends, one full line box tall, so wrapped lines join into one shape. Text stays full ink and must keep WCAG AA contrast.
+* **Paint cues inside a highlight yourself.** `TextHighlight` skips the inline cue slot and rounds the corners on both sides, leaving a visible hole around `θ`. Give the cue the same wash at the same height, with no gap or rounded corners where they meet. The cue's wash overhangs its slot by `1 px` a side, which hides the pale line where two antialiased edges meet; because the color is opaque, the overlap does not show.
 * Add a per-block highlight signature to the `reader:block:{idx}` memo key beside `cue_sig`. Adding or removing a highlight rebuilds **only the affected blocks**.
 * In Skim Mode, blocks with a highlight stay at `100%` ink, the same way open-gloss anchors do in `sync_skim_inputs`.
 * A fold spine hiding highlights adds a quiet count, e.g. `· 2 highlights`. Count distinct highlights, not `folded_anchor_count`, which counts one anchor per block.
 
 ### 3.1 Resolving Anchors
-* Resolve through `PipelineState::layout_with_anchors` when highlights, fold structure, or the document change, and cache the result.
-* **Never call it on animation ticks:** every call resolves every anchor again. Existing per-tick `layout()` calls stay anchor-free.
+* Call `span_anchor::resolve_anchor` directly when a highlight is made or the file reloads, and keep the resolved ranges. `PipelineState::layout_with_anchors` only returns counts for folded anchors, not ranges.
+* **Never resolve on animation ticks.** Existing per-tick `layout()` calls stay anchor-free.
 * Text only changes on reload, so anchors only need judging there (§4.2).
 
 ## 4. Reload From Disk (`R`)
@@ -99,7 +100,7 @@ Use `Block.text` for every `span-anchor` call, never `Block.label`.
 * Highlights that are not found do not count toward showing or running Focus.
 
 ### 4.3 Status Line
-* After a reload, show one quiet message in the top bar for `6 s` (`reader:topbar:status`): `Reloaded`, `Reloaded · 1 approximate`, `Reloaded · 1 not found`, or both counts. Count highlights, not parts.
+* After a reload, show one quiet message in the top bar for `6 s` (`reader:topbar:status`): `Reloaded`, `Reloaded · 1 approximate`, `Reloaded · 1 not found`, or both counts. Count highlights, not parts: one is not found only when no part resolves, and approximate when any part is uncertain or gone.
 * Use muted ink in the existing top-bar style, with `role("status")`. It must not move `Skim` or the folio.
 
 ## 5. Focus Folding
@@ -124,7 +125,7 @@ Use `Block.text` for every `span-anchor` call, never `Block.label`.
 * **Swap instantly, using `anim_duration = Millis(0)` for these commits.** `doc-fold` joins overlapping folds and never shrinks them, even while they are opening. In a probe, an animated swap turned manual folds `4..=7` and `12..=15` into one `1..=19` fold, which would also hide highlighted blocks.
 * **On:** one instant `FoldOp::AggregateTargets { targets, context_margin: 0, direction: FoldDirection::All, intensity_bps: Bps(10_000) }`. The instant form clears old folds first.
 * **Off:** one instant `AggregateTargets` with every block as a target, which clears all folds, then one instant `CollapseRange` per saved fold. Restoring with a single `AggregateTargets` would merge neighbouring sections.
-* Keep the first visible block that stays open at the same place on screen across the whole swap.
+* Keep one visible block that stays open at the same place on screen across the whole swap: the first highlighted one, or else the first of any kind. In Focus the first block is often the title, and holding that would push the highlight away as the page unfolds.
 * Manual section folds, `Unfold All`, and single-spine unfolds keep their existing animation.
 
 ## 6. Layered `Esc`
@@ -181,7 +182,7 @@ Run against a throwaway prototype of the real reader before implementation, usin
 * **Re-anchoring:** each row of the §4.2 table, including a short highlight whose passage was deleted while the same word remains elsewhere.
 * **Reload failures:** a missing or empty file keeps the page and highlights.
 * **Keys:** the `Esc` order in §6; `H`, `F`, and `R` ignored with modifiers or nothing to act on.
-* **`highlights_and_focus_are_fast_bounded_and_linear`:** enforces every limit in §7.
+* **`highlights_and_focus_are_fast_bounded_and_linear`:** enforces every limit in §7, on the sample and on a paper four times as long.
 
 ### Layer 2: User-Journey E2E Tests (Headless Rune + CI)
 1. **`ui_m5_selection_toolbar` (`1280×800`):** drag across prose; the toolbar appears inside the window with `0 px` layout shift.

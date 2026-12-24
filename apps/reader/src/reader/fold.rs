@@ -33,12 +33,6 @@ impl SectionRange {
     pub fn fold_end_inclusive(&self) -> usize {
         self.end_excl.saturating_sub(1)
     }
-
-    /// Number of blocks absorbed into the fold spine (heading + body blocks).
-    #[inline]
-    pub fn block_count(&self) -> usize {
-        self.end_excl.saturating_sub(self.heading_index)
-    }
 }
 
 fn heading_level(block: &Block) -> Option<u8> {
@@ -96,10 +90,10 @@ pub fn section_for_heading(
         .find(|section| section.heading_index == heading_index)
 }
 
-/// First readable prose block (paragraph, quote, or list item) inside the section body.
-fn opening_prose<'a>(blocks: &'a [Block], range: &SectionRange) -> Option<&'a str> {
-    let end = range.end_excl.min(blocks.len());
-    let mut i = range.body_start.min(end);
+/// First readable prose block (paragraph, quote, or list item) in `start..end_excl`.
+fn opening_prose(blocks: &[Block], start: usize, end_excl: usize) -> Option<&str> {
+    let end = end_excl.min(blocks.len());
+    let mut i = start.min(end);
     while i < end {
         let block = &blocks[i];
         if !matches!(block.kind, BlockKind::Heading(_) | BlockKind::Code) {
@@ -111,6 +105,34 @@ fn opening_prose<'a>(blocks: &'a [Block], range: &SectionRange) -> Option<&'a st
         i += 1;
     }
     None
+}
+
+pub fn blocks_label(count: usize) -> String {
+    if count == 1 {
+        "1 block".to_string()
+    } else {
+        format!("{count} blocks")
+    }
+}
+
+/// The heading a fold opens with, or `None` when it starts mid-section. A Focus fold can run over
+/// several sections; it then names the last one at the same level or above, too.
+pub fn fold_title(blocks: &[Block], start: usize, end: usize) -> Option<String> {
+    let name = |b: &Block| Some(b.label.trim().to_string()).filter(|t| !t.is_empty());
+    let first = blocks.get(start)?;
+    let level = heading_level(first)?;
+    let title = name(first).unwrap_or_else(|| "Section".to_string());
+    let last = blocks
+        .get(start + 1..=end.min(blocks.len() - 1))
+        .unwrap_or_default()
+        .iter()
+        .rev()
+        .find(|b| heading_level(b).is_some_and(|l| l <= level))
+        .and_then(name);
+    Some(match last {
+        Some(last) => format!("{title} … {last}"),
+        None => title,
+    })
 }
 
 /// Gap kept between the hover peek card and an open margin card.
@@ -184,12 +206,13 @@ pub fn place_peek_y(
 /// `max_lines` and fits `max_width` in the bundled Source Serif 4 Regular metrics at `size`.
 pub fn peek_excerpt(
     blocks: &[Block],
-    range: &SectionRange,
+    start: usize,
+    end_excl: usize,
     size: f32,
     max_width: f32,
     max_lines: usize,
 ) -> (String, usize) {
-    let Some(prose) = opening_prose(blocks, range) else {
+    let Some(prose) = opening_prose(blocks, start, end_excl) else {
         return (String::new(), 0);
     };
     let metrics = source_serif_regular();
@@ -323,7 +346,7 @@ mod tests {
             "H1 and the empty H3 (block 7) must be omitted"
         );
         assert_eq!(sections[0].fold_end_inclusive(), 5);
-        assert_eq!(sections[0].block_count(), 4);
+        assert_eq!(sections[0].end_excl - sections[0].heading_index, 4);
         assert!(section_for_heading(&sections, 0).is_none(), "H1 never folds");
         assert!(section_for_heading(&sections, 7).is_none(), "empty H3 never folds");
         assert!(section_for_heading(&sections, 4).is_some());
@@ -345,7 +368,7 @@ mod tests {
         let md = format!("## Section\n\n{long}\n\nSecond paragraph.\n");
         let blocks = parse_markdown(&md);
         let sections = extract_section_ranges(&blocks);
-        let (text, lines) = peek_excerpt(&blocks, &sections[0], 14.0, 264.0, 3);
+        let (text, lines) = peek_excerpt(&blocks, sections[0].body_start, sections[0].end_excl, 14.0, 264.0, 3);
         assert!(text.starts_with("Reading is an act of construction."));
         assert!(
             text.ends_with(PEEK_ELLIPSIS),

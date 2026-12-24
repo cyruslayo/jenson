@@ -37,5 +37,8 @@ rune = { workspace = true, features = [
     "wgsl-compiler",
 ] }
 
+[dev-dependencies]
+bolero.workspace = true
+
 [lints]
 workspace = true

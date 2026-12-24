@@ -7,15 +7,18 @@
 //! driven by the verified `fluid-gloss` fixed-point engine. CI scene labs remain untouched and
 //! continue to run through `--scene smoke|fold|gloss|pipeline|saliency`.
 
+pub mod focus;
 pub mod fold;
 pub mod gloss;
+pub mod highlight;
 pub mod markdown;
 pub mod metrics;
+pub mod reload;
 pub mod wear;
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -36,8 +39,11 @@ use rune::{
 };
 
 use crate::scenes::{ReaderState, SceneId};
+use focus::FocusState;
 use gloss::{Cue, CueKind, GlossDef, GlossDocument};
+use highlight::{HighlightSet, Match, SelectionAction};
 use markdown::{Block, BlockKind, parse_markdown};
+use reload::{PendingReload, Status};
 use wear::WearUi;
 
 /// Bundled default document. Kept at the repository root so it is shared with tooling and docs.
@@ -127,6 +133,13 @@ pub const FOLD_GUTTER_STRIP: f32 = FOLD_GUTTER_OFFSET + FOLD_HIT_SIZE * 0.5;
 pub const UNFOLD_ALL_W: f32 = 68.0;
 /// Width reserved for the always-present `Skim` top-bar toggle.
 pub const SKIM_W: f32 = 30.0;
+/// Width reserved for the `Focus` top-bar toggle, mounted only while something is highlighted.
+pub const FOCUS_W: f32 = 34.0;
+/// Selection toolbar metrics.
+pub const TOOLBAR_H: f32 = 26.0;
+pub const TOOLBAR_PAD_X: f32 = 10.0;
+pub const TOOLBAR_GAP: f32 = 6.0;
+const TOOLBAR_EDGE: f32 = 8.0;
 /// Replaceable poll wake used while reading dwell accumulates.
 const DWELL_WAKE: WakeKey = WakeKey::new(0x4D34);
 /// Option A hover-peek card metrics.
@@ -501,6 +514,7 @@ pub fn pipeline_config(margin_mode: bool) -> PipelineConfig {
     PipelineConfig {
         gloss: gloss_config(margin_mode),
         fold: fold_config(),
+        anchor: highlight::anchor_config(),
         ..PipelineConfig::default()
     }
 }
@@ -735,6 +749,18 @@ pub struct ReaderShell {
     pub fold_last_sig: u64,
     /// Skim Mode and live read-wear presentation state.
     pub wear: WearUi,
+    /// Highlights, kept for this session and re-anchored on reload.
+    pub highlights: HighlightSet,
+    /// Set while a released selection offers its toolbar.
+    pub selection_toolbar: Option<SelectionAction>,
+    pub focus: Option<FocusState>,
+    /// The open file and its text as last read. `None` for the bundled sample.
+    pub source_path: Option<PathBuf>,
+    pub source_text: String,
+    /// Counts reloads. Part of every document-dependent `memo` key.
+    pub generation: u64,
+    pub pending_reload: Option<PendingReload>,
+    pub status: Option<Status>,
     /// Instrumentation for the Layer 1 performance regression tests.
     pub perf: GlossPerf,
 }
@@ -838,6 +864,14 @@ impl ReaderShell {
             hovered_unfold_all: false,
             fold_last_sig: fold_structure_signature(&[]),
             wear: WearUi::default(),
+            highlights: HighlightSet::default(),
+            selection_toolbar: None,
+            focus: None,
+            source_path: None,
+            source_text: String::new(),
+            generation: 0,
+            pending_reload: None,
+            status: None,
             perf: GlossPerf::default(),
         }
     }
@@ -916,6 +950,14 @@ impl ReaderShell {
             hovered_unfold_all: false,
             fold_last_sig,
             wear,
+            highlights: HighlightSet::default(),
+            selection_toolbar: None,
+            focus: None,
+            source_path: None,
+            source_text: source.to_string(),
+            generation: 0,
+            pending_reload: None,
+            status: None,
             perf: GlossPerf::default(),
         }
     }
@@ -936,7 +978,10 @@ impl ReaderShell {
     pub fn from_path(path: &Path) -> Self {
         let display = path.display().to_string();
         match std::fs::read_to_string(path) {
-            Ok(source) => Self::from_source(&source, &display),
+            Ok(source) => Self {
+                source_path: Some(path.to_path_buf()),
+                ..Self::from_source(&source, &display)
+            },
             Err(err) => Self::from_io_error(display, &err),
         }
     }
@@ -1000,15 +1045,20 @@ impl ReaderShell {
         let top_doc = rect[1] + self.scroll_y - TOPBAR_H;
         let height = rect[3];
         if top_doc.is_finite() && height.is_finite() {
-            self.pending_measures[idx] = Some((top_doc.max(0.0), height.max(0.0)));
+            self.pending_measures[idx] = Some((top_doc, height.max(0.0)));
         }
         if self.pending_measures.iter().all(|m| m.is_some()) {
             let mut spans = Vec::with_capacity(self.blocks.len());
+            // A reload can lay the page out before its clamped scroll offset is known here. The
+            // first block always starts at its own margin, which gives the offset away.
+            let first = self.pending_measures[0].map_or(0.0, |m| m.0);
+            let expected = block_margin_sequence(&self.blocks).first().map_or(0.0, |m| m.0);
+            let drift = if (first - expected).abs() > 0.5 { first - expected } else { 0.0 };
             for (i, measure) in self.pending_measures.iter().enumerate() {
                 if let Some((top, h)) = *measure {
                     spans.push(BaseBlockSpan::new(
                         BlockId(i as u32),
-                        BaseY(gloss::subpx_from_px(top)),
+                        BaseY(gloss::subpx_from_px((top - drift).max(0.0))),
                         gloss::subpx_from_px(h),
                     ));
                 }
@@ -1366,7 +1416,7 @@ impl ReaderShell {
         !self.pipeline.fold_state().folds().is_empty()
     }
 
-    fn current_pipeline_config(&self) -> PipelineConfig {
+    pub fn current_pipeline_config(&self) -> PipelineConfig {
         pipeline_config(gloss::is_margin_mode(self.current_gloss_width()))
     }
 
@@ -1379,7 +1429,7 @@ impl ReaderShell {
             .find(|fold| fold.id == fold_id)
     }
 
-    fn note_fold_structure(&mut self) {
+    pub fn note_fold_structure(&mut self) {
         if let Some(hovered) = self.hovered_spine
             && !self
                 .pipeline
@@ -1434,6 +1484,7 @@ impl ReaderShell {
             op,
             Some(BlockId(heading_idx as u32)),
         );
+        self.remember_manual_fold(section);
         self.hovered_toggle = None;
         self.hovered_spine = None;
         self.sync_pipeline_live_values();
@@ -1457,6 +1508,7 @@ impl ReaderShell {
             PipelineOp::Fold(FoldOp::Unfold(fold_id)),
             Some(BlockId(fold.start_block as u32)),
         );
+        self.forget_saved_folds_in(fold.start_block, fold.end_block);
         self.hovered_spine = None;
         self.hovered_toggle = None;
         self.sync_pipeline_live_values();
@@ -1468,6 +1520,7 @@ impl ReaderShell {
     /// Top-bar `Unfold All` / layered `Esc`: unfolds every folded section, anchoring the first
     /// visible focused block through `reader-pipeline`'s `scroll_delta`.
     pub fn unfold_all_folds(&mut self, tx: &mut Tx) {
+        self.focus = None;
         if self.pipeline.fold_state().folds().is_empty() {
             return;
         }
@@ -1545,6 +1598,7 @@ impl ReaderShell {
         let max = self.metrics.get().max_y.max(0.0);
         let next = clamp_scroll(target, max);
         self.scroll_y = next;
+        self.selection_toolbar = None;
         tx.scroll_to_instant("reader:viewport", 0.0, next);
     }
 
@@ -1577,9 +1631,13 @@ pub fn poll(s: &mut ReaderState, t_sec: f64, tx: &mut Tx) -> bool {
     let mut changed = s.reader.sync_metrics_with_animation(geometry_was_animating);
     if s.reader.measure_sync_pending {
         s.reader.measure_sync_pending = false;
+        if let Some(pending) = s.reader.pending_reload.take() {
+            s.reader.finish_reload(pending, tx);
+        }
         s.reader.publish_wear_geometry();
         changed = true;
     }
+    changed |= s.reader.poll_status(t_sec, tx);
     let view_width = s.reader.view_width.get();
     if view_width.is_finite()
         && view_width > 0.0
@@ -1684,10 +1742,18 @@ pub fn poll(s: &mut ReaderState, t_sec: f64, tx: &mut Tx) -> bool {
 
 pub fn on_key(s: &mut ReaderState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if matches!(ev.key, Key::Escape) {
-        // Layered Esc unwind: open glosses close first (folded reading workspace is preserved);
-        // once zero glosses are open, Esc unfolds all folded sections; last, it leaves Skim Mode.
+        // Layered Esc unwind: a text selection clears first, then open glosses close (the folded
+        // reading workspace is preserved), then Focus ends and gives manual folds back, then
+        // every folded section unfolds; last, it leaves Skim Mode. Highlights are never touched.
+        if s.reader.clear_selection(tx) {
+            return true;
+        }
         if s.reader.has_glosses() || !s.reader.pipeline.gloss_state().entries().is_empty() {
             s.reader.close_all_glosses(tx);
+            return true;
+        }
+        if s.reader.focus.is_some() {
+            s.reader.leave_focus(tx);
             return true;
         }
         if s.reader.has_active_folds() {
@@ -1700,13 +1766,21 @@ pub fn on_key(s: &mut ReaderState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return false;
     }
-    if matches!(&ev.key, Key::Text(k) if k.eq_ignore_ascii_case("s"))
+    if let Key::Text(k) = &ev.key
         && !(ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo)
         && s.reader.error.is_none()
     {
-        let on = !s.reader.wear.skim;
-        s.reader.set_skim(on, tx);
-        return true;
+        match k.to_ascii_lowercase().as_str() {
+            "s" => {
+                let on = !s.reader.wear.skim;
+                s.reader.set_skim(on, tx);
+                return true;
+            }
+            "h" => return s.reader.toggle_highlight(tx),
+            "f" => return s.reader.toggle_focus(tx),
+            "r" => return s.reader.reload(tx),
+            _ => {}
+        }
     }
     let viewport_h = {
         let m = s.reader.metrics.get();
@@ -1736,6 +1810,7 @@ fn on_wheel(shell: &mut ReaderShell, ev: WheelEvent, tx: &mut Tx) -> bool {
     let current = clamp_scroll(shell.scroll_y, max);
     let next = clamp_scroll(current - ev.dy, max);
     shell.scroll_y = next;
+    shell.selection_toolbar = None;
     tx.scroll_to_instant("reader:viewport", 0.0, next);
     true
 }
@@ -1812,7 +1887,7 @@ fn document_cue_el(
         .label(label.clone())
         .hover(LinkPaint::new().color(accent).underline(accent))
         .pressed(LinkPaint::new().color(accent).underline(accent));
-    text(display)
+    let cue_el = text(display)
         .key(format!("reader:cue:{}:{}", block_idx, gloss_id.0))
         .role("button")
         .label(label)
@@ -1822,7 +1897,17 @@ fn document_cue_el(
         .link(link)
         .on_link(move |st: &mut ReaderState, _id: &str, tx: &mut Tx| {
             st.reader.toggle_cue(block_idx, gloss_id, tx);
-        })
+        });
+    // The block's `TextHighlight` stops at this slot, so carry its wash across.
+    let Some(state) = highlight::cue_state(shell, block_idx, cue) else {
+        return cue_el;
+    };
+    let cue_el = highlight::wash_cue(cue_el);
+    if state == Match::Approximate {
+        cue_el.text_decoration(highlight::approximate_underline(0..len))
+    } else {
+        cue_el
+    }
 }
 
 fn nested_cue_el(shell: &ReaderShell, parent_id: GlossId, cue: &Cue) -> El {
@@ -1914,6 +1999,7 @@ fn inline_element(
         .wrap()
         .wrap_anywhere()
         .w_full();
+    let el = highlight::decorate_text(shell, idx, block, el, highlight::serif_line_pad(font));
     attach_cues_to_text(
         shell,
         idx,
@@ -2033,6 +2119,13 @@ fn render_block(
                 .w_full()
                 .text_indent(-LIST_MARKER_INDENT)
                 .span_box(0..marker_len, marker_box);
+            let text_el = highlight::decorate_text(
+                shell,
+                idx,
+                block,
+                text_el,
+                highlight::serif_line_pad(list_font),
+            );
             let text_el = attach_cues_to_text(
                 shell,
                 idx,
@@ -2056,14 +2149,18 @@ fn render_block(
             .border(1.0, code_border())
             .role("code")
             .label(block.label.clone())
-            .child(
+            .child(highlight::decorate_text(
+                shell,
+                idx,
+                block,
                 text(block.text.as_str())
                     .font(TextStyle::new(14.5, 400.0).mono().lh(22.0))
                     .color(ink())
                     .wrap()
                     .wrap_anywhere()
                     .w_full(),
-            ),
+                highlight::line_pad(14.5, 22.0, highlight::MONO_EM_HEIGHT),
+            )),
     }
 }
 
@@ -2144,6 +2241,7 @@ fn render_gloss_card_content(
             margin_mode as u8,
             notice as u8,
             signature,
+            shell.generation,
         ),
         || {
             shell.perf.card_builds.set(shell.perf.card_builds.get() + 1);
@@ -2419,15 +2517,10 @@ fn render_fold_spine(
         .perf
         .spine_builds
         .set(shell.perf.spine_builds.get() + 1);
-    let title = shell
-        .blocks
-        .get(start_block)
-        .map(|b| b.label.trim().to_string())
-        .filter(|t| !t.is_empty())
-        .unwrap_or_else(|| "Section".to_string());
-    let block_count = fold::section_for_heading(&shell.sections, start_block)
-        .map(|section| section.block_count())
-        .unwrap_or_else(|| end_block.saturating_sub(start_block).saturating_add(1));
+    let block_count = end_block.saturating_sub(start_block).saturating_add(1);
+    let heading = fold::fold_title(&shell.blocks, start_block, end_block);
+    let blocks_label = fold::blocks_label(block_count);
+    let title = heading.clone().unwrap_or_else(|| blocks_label.clone());
     let initial_h = live
         .map(|l| l.get())
         .unwrap_or_else(|| screen_h.to_f32_px())
@@ -2448,41 +2541,54 @@ fn render_fold_spine(
         .child(indicator)
         .child(title_el);
 
-    let blocks_label = if block_count == 1 {
-        "1 block".to_string()
-    } else {
-        format!("{block_count} blocks")
-    };
-    let mut right = row()
-        .gap(4.0)
-        .items_center()
-        .child(
+    let mut right = row().gap(4.0).items_center();
+    let mut separate = false;
+    // A fold without a heading is already titled by its block count.
+    if heading.is_some() {
+        separate = true;
+        right = right.child(
             text(blocks_label.as_str())
                 .font(fold_meta_font())
                 .font_features([(*b"tnum", 1)])
                 .color(secondary_ink()),
         );
+    }
+    let mut badges = Vec::new();
     if folded_gloss_count > 0 {
         let gloss_label = if folded_gloss_count == 1 {
             "1 gloss".to_string()
         } else {
             format!("{folded_gloss_count} glosses")
         };
-        right = right
-            .child(
+        badges.push(("gloss-badge", gloss_label));
+    }
+    let highlights = shell.highlights.count_in(start_block, end_block);
+    if highlights > 0 {
+        let label = if highlights == 1 {
+            "1 highlight".to_string()
+        } else {
+            format!("{highlights} highlights")
+        };
+        badges.push(("highlight-badge", label));
+    }
+    for (kind, label) in badges {
+        if separate {
+            right = right.child(
                 text(" · ")
                     .font(fold_meta_font())
                     .color(secondary_ink()),
-            )
-            .child(
-                text(gloss_label.as_str())
-                    .key(format!("reader:fold:spine:gloss-badge:{}", id.0))
-                    .font(fold_meta_font())
-                    .font_features([(*b"tnum", 1)])
-                    .color(secondary_ink())
-                    .role("status")
-                    .label(gloss_label),
             );
+        }
+        separate = true;
+        right = right.child(
+            text(label.as_str())
+                .key(format!("reader:fold:spine:{kind}:{}", id.0))
+                .font(fold_meta_font())
+                .font_features([(*b"tnum", 1)])
+                .color(secondary_ink())
+                .role("status")
+                .label(label),
+        );
     }
 
     let surface = row()
@@ -2502,7 +2608,11 @@ fn render_fold_spine(
         .child(left)
         .child(right);
 
-    let spine_label = format!("Unfold section {title}");
+    let spine_label = if heading.is_some() {
+        format!("Unfold section {title}")
+    } else {
+        format!("Unfold {title}")
+    };
     let mut spine = col()
         .key(format!("reader:fold:spine:{}", id.0))
         .w_full()
@@ -2570,28 +2680,12 @@ fn fold_peek_spec(shell: &ReaderShell, id: FoldId) -> FoldPeekSpec {
         .iter()
         .copied()
         .find(|fold| fold.id == id);
-    let range = fold.and_then(|fold| fold::section_for_heading(&shell.sections, fold.start_block));
-    let heading_idx = range
-        .map(|r| r.heading_index)
-        .or_else(|| fold.map(|f| f.start_block))
-        .unwrap_or(0);
-    let title = shell
-        .blocks
-        .get(heading_idx)
-        .map(|b| b.label.trim().to_string())
-        .filter(|t| !t.is_empty())
-        .unwrap_or_else(|| "Section".to_string());
+    let (start, end) = fold.map_or((0, 0), |fold| (fold.start_block, fold.end_block));
+    let title = fold::fold_title(&shell.blocks, start, end)
+        .unwrap_or_else(|| fold::blocks_label(end - start + 1));
     let inner_w = gloss::MARGIN_CARD_W - 2.0 * PEEK_PAD;
-    let (body, lines) = match range {
-        Some(section) => fold::peek_excerpt(
-            &shell.blocks,
-            &section,
-            PEEK_BODY_SIZE,
-            inner_w,
-            3,
-        ),
-        None => (String::new(), 0),
-    };
+    let (body, lines) =
+        fold::peek_excerpt(&shell.blocks, start, end + 1, PEEK_BODY_SIZE, inner_w, 3);
     FoldPeekSpec {
         title,
         body,
@@ -2695,28 +2789,30 @@ fn error_view(error: &LoadError) -> El {
         )
 }
 
-/// Quiet `Skim` text toggle: muted ink when off, warm accent with a hairline underline when on.
-fn render_skim_toggle(on: bool) -> El {
-    let label = "Skim";
+/// Quiet top-bar text toggle: muted ink when off, warm accent with a hairline underline when on.
+fn render_topbar_toggle(
+    key: &'static str,
+    label: &'static str,
+    width: f32,
+    on: bool,
+    press: fn(&mut ReaderShell, &mut Tx),
+) -> El {
     let color = if on { accent_ink() } else { secondary_ink() };
     let mut span = Span::new(0, label.len()).color(color);
     if on {
         span = span.underline(color);
     }
     row()
-        .key("reader:topbar:skim")
-        .w(SKIM_W)
+        .key(key)
+        .w(width)
         .h(18.0)
         .items_center()
         .justify_end()
         .radius(3.0)
         .cursor(Cursor::Pointer)
         .role("button")
-        .label(if on { "Skim, on" } else { "Skim, off" })
-        .on_press(|st: &mut ReaderState, tx: &mut Tx| {
-            let on = !st.reader.wear.skim;
-            st.reader.set_skim(on, tx);
-        })
+        .label(format!("{label}, {}", if on { "on" } else { "off" }))
+        .on_press(move |st: &mut ReaderState, tx: &mut Tx| press(&mut st.reader, tx))
         .child(
             text(label)
                 .font(top_hint_font())
@@ -2725,15 +2821,71 @@ fn render_skim_toggle(on: bool) -> El {
         )
 }
 
+fn hint_width(label: &str) -> f32 {
+    metrics::plex_sans_medium().measure_px(label, 11.5).ceil() + 1.0
+}
+
+/// Top-left corner of the selection toolbar: above the first selected line, or below the last
+/// one when the top bar is in the way, and always inside the window.
+fn toolbar_position(first: [f32; 4], last: [f32; 4], width: f32, window: (f32, f32)) -> (f32, f32) {
+    let above = first[1] - TOOLBAR_GAP - TOOLBAR_H;
+    let min_y = TOPBAR_H + TOOLBAR_GAP;
+    let y = if above >= min_y {
+        above
+    } else {
+        last[1] + last[3] + TOOLBAR_GAP
+    };
+    let max_x = (window.0 - SCROLLBAR_W - TOOLBAR_EDGE - width).max(TOOLBAR_EDGE);
+    let max_y = (window.1 - TOOLBAR_EDGE - TOOLBAR_H).max(min_y);
+    (first[0].clamp(TOOLBAR_EDGE, max_x), y.clamp(min_y, max_y))
+}
+
+fn render_selection_toolbar(action: SelectionAction, rects: &[[f32; 4]], window: (f32, f32)) -> Option<El> {
+    let (&first, &last) = (rects.first()?, rects.last()?);
+    let label = action.label();
+    let width = hint_width(label) + 2.0 * TOOLBAR_PAD_X;
+    let (x, y) = toolbar_position(first, last, width, window);
+    Some(
+        el().key("reader:selection:toolbar")
+            .pin(Some(x), Some(y), None, None)
+            .w(width)
+            .h(TOOLBAR_H)
+            .fill(paper())
+            .border(1.0, hairline())
+            .radius(4.0)
+            .role("toolbar")
+            .label("Selection")
+            .keeps_text_selection()
+            .child(
+                row()
+                    .key("reader:selection:highlight")
+                    .w_full()
+                    .h_full()
+                    .items_center()
+                    .justify_center()
+                    .radius(4.0)
+                    .cursor(Cursor::Pointer)
+                    .hover_fill(card_bg())
+                    .role("button")
+                    .label(label)
+                    .on_press(|st: &mut ReaderState, tx: &mut Tx| {
+                        st.reader.toggle_highlight(tx);
+                    })
+                    .child(text(label).font(top_hint_font()).color(secondary_ink())),
+            ),
+    )
+}
+
+fn header_fits(title: &str, width: f32) -> bool {
+    let caps = title.to_uppercase();
+    let tracking = HEADER_FONT_SIZE * HEADER_TRACKING_EM * caps.chars().count() as f32;
+    metrics::plex_sans_medium().measure_px(&caps, HEADER_FONT_SIZE) + tracking <= width - 1.0
+}
+
 /// The running head, shortened to the part before a colon when the full title does not fit.
 fn running_title_text(title: &str, width: f32) -> &str {
-    let fits = |t: &str| {
-        let caps = t.to_uppercase();
-        let tracking = HEADER_FONT_SIZE * HEADER_TRACKING_EM * caps.chars().count() as f32;
-        metrics::plex_sans_medium().measure_px(&caps, HEADER_FONT_SIZE) + tracking <= width - 1.0
-    };
     match title.split_once(": ") {
-        Some((short, _)) if !fits(title) => short,
+        Some((short, _)) if !header_fits(title, width) => short,
         _ => title,
     }
 }
@@ -2764,18 +2916,30 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
     let progress_text = format!("{}%", progress_percent(shell.scroll_y, max_scroll));
     let progress_w = 44.0;
     let header_gap = 12.0;
-    let title_w = if margin_mode {
-        (geom.column_w - header_gap - progress_w).max(80.0)
+    let has_highlights = shell.highlights.has_live();
+    let status_w = shell.status.as_ref().map(|status| hint_width(&status.text));
+    let mut actions_w = progress_w + header_gap + SKIM_W;
+    for (shown, w) in [
+        (has_highlights, FOCUS_W),
+        (has_folds, UNFOLD_ALL_W),
+        (has_open_gloss, TOP_HINT_W),
+        (status_w.is_some(), status_w.unwrap_or(0.0)),
+    ] {
+        if shown {
+            actions_w += header_gap + w;
+        }
+    }
+    let title_room = if margin_mode {
+        (geom.column_w - header_gap - progress_w).min(
+            column_w + gloss::MARGIN_GUTTER + gloss::MARGIN_CARD_W - actions_w - header_gap,
+        )
     } else {
-        let mut w = geom.column_w - 2.0 * header_gap - progress_w - SKIM_W;
-        if has_folds {
-            w -= header_gap + UNFOLD_ALL_W;
-        }
-        if has_open_gloss {
-            w -= header_gap + TOP_HINT_W;
-        }
-        w.max(80.0)
+        geom.column_w - actions_w - header_gap
     };
+    // A passing message may take the title's room, but never shows it cut off.
+    let title_yields = shell.status.is_some()
+        && !header_fits(running_title_text(&shell.title, title_room), title_room);
+    let title_w = title_room.max(if title_yields { 0.0 } else { 80.0 });
     let topbar_left = geom.page_pad;
     let topbar_right = if margin_mode {
         // In wide mode the quiet action cluster right-aligns to the outer edge of the margin
@@ -2798,7 +2962,7 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
         .h(16.0)
         .items_center()
         .label(shell.title.clone());
-    if show_header_title {
+    if show_header_title && !title_yields {
         title_slot = title_slot.child(
             text(running_title_text(&shell.title, title_w))
                 .key("reader:header:title")
@@ -2823,9 +2987,25 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
                 .font_features([(*b"tnum", 1)])
                 .color(secondary_ink()),
         );
-    // Conditional actions mount left of the folio, so the folio and `Skim` never move.
+    // Conditional actions mount left of the folio, so the folio and `Skim` never move, and
+    // `Focus` holds still beside them while the others come and go.
     let topbar_right_el = {
         let mut right_group = row().gap(header_gap).items_center();
+        if let (Some(status), Some(w)) = (&shell.status, status_w) {
+            right_group = right_group.child(
+                row()
+                    .key("reader:topbar:status")
+                    .w(w)
+                    .justify_end()
+                    .role("status")
+                    .label(status.text.clone())
+                    .child(
+                        text(status.text.as_str())
+                            .font(top_hint_font())
+                            .color(secondary_ink()),
+                    ),
+            );
+        }
         if has_folds {
             let unfold_color = if shell.hovered_unfold_all {
                 accent_ink()
@@ -2880,7 +3060,24 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
                 );
             right_group = right_group.child(reset_btn);
         }
-        right_group.child(progress_row).child(render_skim_toggle(shell.wear.skim))
+        if has_highlights {
+            right_group = right_group.child(render_topbar_toggle(
+                "reader:topbar:focus",
+                "Focus",
+                FOCUS_W,
+                shell.focus.is_some(),
+                |shell, tx| {
+                    shell.toggle_focus(tx);
+                },
+            ));
+        }
+        right_group.child(progress_row).child(render_topbar_toggle(
+            "reader:topbar:skim",
+            "Skim",
+            SKIM_W,
+            shell.wear.skim,
+            |shell, tx| shell.set_skim(!shell.wear.skim, tx),
+        ))
     };
 
     let topbar = row()
@@ -2945,6 +3142,10 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
 
     let mut column = col()
         .key("reader:column")
+        .selection_group(true)
+        .on_selection_change(|st: &mut ReaderState, change: &rune::SelectionChange, tx: &mut Tx| {
+            st.reader.on_selection_change(change, tx);
+        })
         .w(column_w)
         .pt(0.0)
         .pb(BOTTOM_PADDING)
@@ -2992,6 +3193,8 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
                             effective_top.to_bits(),
                             block_mb.to_bits(),
                             cue_sig,
+                            shell.highlights.signature(idx),
+                            shell.generation,
                         ),
                         || {
                             shell
@@ -3013,6 +3216,9 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
                                     st.reader.record_block_layout(idx, rect);
                                     if is_h1 {
                                         st.reader.record_h1_layout(rect);
+                                    }
+                                    if st.reader.measure_sync_pending {
+                                        tx.wake_after(Duration::ZERO);
                                     }
                                     tx.live_only();
                                 },
@@ -3104,7 +3310,16 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
         .clip_x()
         .instant_changes()
         .motion(Spring::NONE)
-        .child(column);
+        // Rune reports an element's layout when it is new or moves. A reload needs every block
+        // measured again, moved or not, so each generation mounts afresh.
+        .child(
+            col()
+                .key(format!("reader:document:{}", shell.generation))
+                .w(column_w)
+                .instant_changes()
+                .motion(Spring::NONE)
+                .child(column),
+        );
     let mut content_row = row()
         .w_full()
         .pl(geom.page_pad)
@@ -3261,6 +3476,14 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
         })
         .child(col().w_full().h_full().child(topbar).child(viewport))
         .child(scrollbar);
+    // Reading the boxes re-runs the view whenever they move, so only do it while they are used.
+    let root = match shell
+        .selection_toolbar
+        .and_then(|action| render_selection_toolbar(action, &cx.selection_rects(), (win_w, win_h)))
+    {
+        Some(toolbar) => root.child(toolbar),
+        None => root,
+    };
     let elapsed_ns = view_started.elapsed().as_nanos() as u64;
     shell
         .perf
@@ -3508,7 +3731,7 @@ mod tests {
         let style_for = |prefix: &str| -> rune::ResolvedTextStyle {
             els.iter()
                 .find(|e| {
-                    e.key.is_none()
+                    e.key.as_deref().is_none_or(|k| k.starts_with("reader:text:"))
                         && e.text_style.is_some()
                         && e.text
                             .as_deref()
@@ -3822,7 +4045,7 @@ mod tests {
         let code_text = els
             .iter()
             .find(|e| {
-                e.key.is_none()
+                e.key.as_deref().is_some_and(|k| k.starts_with("reader:text:"))
                     && e.text.as_deref().is_some_and(|t| t.starts_with("let max_scroll"))
             })
             .expect("code text");
@@ -5245,5 +5468,697 @@ mod tests {
         }
         let ms = rt.state.reader.pipeline.wear_state().read_ms(1).unwrap();
         assert!((34_000..=35_100).contains(&ms), "moves inside one paragraph must count: {ms}");
+    }
+
+    // ---- UI Milestone 5 ----
+
+    fn fold_ranges(rt: &Runtime<ReaderState>) -> Vec<(usize, usize)> {
+        rt.state.reader.collapsed_ranges()
+    }
+
+    fn spine_rects(rt: &Runtime<ReaderState>) -> Vec<[f32; 4]> {
+        rt.elements()
+            .into_iter()
+            .filter(|e| {
+                e.key
+                    .as_deref()
+                    .and_then(|k| k.strip_prefix("reader:fold:spine:"))
+                    .is_some_and(|k| k.parse::<u32>().is_ok())
+            })
+            .map(|e| e.rect)
+            .collect()
+    }
+
+    /// The projected layout must agree with what Rune laid out.
+    fn assert_projection_matches(rt: &Runtime<ReaderState>, what: &str) {
+        let shell = &rt.state.reader;
+        let cfg = shell.current_pipeline_config();
+        let layout = shell.pipeline.layout(&shell.gloss_blocks, &cfg);
+        let m = shell.metrics.get();
+        assert!(
+            (shell.content_height(&layout).max(m.viewport_h) - m.content_h).abs() < 0.6,
+            "{what}: content {} vs {}",
+            shell.content_height(&layout),
+            m.content_h
+        );
+        assert!((shell.scroll_y - m.offset_y).abs() < 0.01, "{what}: scroll {} vs {}", shell.scroll_y, m.offset_y);
+        for (key, rect) in block_rects(rt) {
+            let Ok(idx) = key["reader:block:".len()..].parse::<usize>() else { continue };
+            let top = shell.block_screen_top(&layout, idx) - shell.scroll_y + TOPBAR_H;
+            assert!((top - rect[1]).abs() < 0.6, "{what}: block {idx} at {} not {top}", rect[1]);
+        }
+    }
+
+    #[test]
+    fn neighbouring_manual_folds_survive_an_instant_focus_swap() {
+        for (width, settled, scroll) in [(1280.0, true, 0.0), (1280.0, false, 0.0), (760.0, true, 900.0), (1280.0, true, 1.0e6)] {
+            let what = format!("{width} settled={settled} scroll={scroll}");
+            let mut rt = render_reader(ReaderShell::bundled(), (width, 800.0));
+            settle(&mut rt, 4);
+            let h2: Vec<_> = rt.state.reader.sections.iter().copied().filter(|s| s.level == 2).collect();
+            // The scrolled-to-the-end case uses the last two sections, so the page ends folded.
+            let h2 = if scroll > 1.0e5 { h2[h2.len() - 2..].to_vec() } else { h2 };
+            let wanted: Vec<_> = h2[..2].iter().map(|s| (s.heading_index, s.fold_end_inclusive())).collect();
+            assert_eq!(wanted[0].1 + 1, wanted[1].0, "the sections must be neighbours");
+            for s in &h2[..2] {
+                rt.update(|st, tx| st.reader.toggle_section_fold(s.heading_index, tx));
+                settle(&mut rt, if settled { 24 } else { 3 });
+            }
+            assert_eq!(fold_ranges(&rt), wanted, "{what}");
+            let wheel = WheelEvent::new(0.0, -scroll).at(400.0, 420.0);
+            rt.wheel_event(wheel);
+            settle(&mut rt, 4);
+
+            // A stand-in for Focus that keeps blocks inside, between, and past the manual folds.
+            let saved = rt.state.reader.collapsed_ranges();
+            let last = rt.state.reader.blocks.len() - 1;
+            let targets = vec![0, wanted[0].0 + 1, wanted[1].0, (wanted[1].1 + 3).min(last)];
+            rt.update(|st, tx| {
+                let t = targets.clone();
+                let anchor = st.reader.swap_anchor(|i| t.contains(&i));
+                st.reader.swap_folds_around(anchor, tx, |shell| shell.fold_all_except(t));
+            });
+            settle(&mut rt, 4);
+            assert!(!rt.state.reader.geometry_is_animating(), "{what}: instant");
+            for &t in &targets {
+                assert!(fold_ranges(&rt).iter().all(|r| !(r.0..=r.1).contains(&t)), "{what}: block {t} open");
+            }
+            assert_projection_matches(&rt, &format!("{what} on"));
+
+            rt.update(|st, tx| {
+                let anchor = st.reader.swap_anchor(|i| !saved.iter().any(|r| (r.0..=r.1).contains(&i)));
+                st.reader.swap_folds_around(anchor, tx, |shell| shell.replace_folds(&saved));
+            });
+            settle(&mut rt, 4);
+            assert_eq!(fold_ranges(&rt), wanted, "{what}: both folds return separately");
+            let spines = spine_rects(&rt);
+            assert_eq!(spines.len(), 2, "{what}: two spines");
+            assert!(spines.iter().all(|r| (r[3] - FOLD_COLLAPSED_H).abs() < 0.05), "{what}: {spines:?}");
+            assert_projection_matches(&rt, &format!("{what} off"));
+        }
+    }
+
+    /// Presses a key the way the window does, so unhandled keys are left alone.
+    fn key(rt: &mut Runtime<ReaderState>, key: Key) {
+        rt.key(KeyEvent {
+            key,
+            mods: rune::Mods::default(),
+        });
+        settle(rt, 3);
+    }
+
+    fn letter(rt: &mut Runtime<ReaderState>, letter: &str) {
+        key(rt, Key::Text(letter.into()));
+    }
+
+    /// Whether the reader consumes this key right now.
+    fn consumes(rt: &mut Runtime<ReaderState>, letter: &str, mods: rune::Mods) -> bool {
+        let mut used = false;
+        rt.update(|st, tx| {
+            used = crate::scenes::on_key(st, &KeyEvent { key: Key::Text(letter.into()), mods }, tx);
+        });
+        used
+    }
+
+    fn rect(rt: &Runtime<ReaderState>, key: &str) -> [f32; 4] {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing {key}"))
+            .rect
+    }
+
+    fn has(rt: &Runtime<ReaderState>, prefix: &str) -> bool {
+        rt.elements().iter().any(|e| e.key.as_deref().is_some_and(|k| k.starts_with(prefix)))
+    }
+
+    /// Scrolls so block `idx` sits 200 px below the top bar.
+    fn bring_up(rt: &mut Runtime<ReaderState>, idx: usize) {
+        let y = rect(rt, &format!("reader:block:{idx}"))[1];
+        rt.wheel_event(WheelEvent::new(0.0, TOPBAR_H + 200.0 - y).at(200.0, 420.0));
+        settle(rt, 3);
+    }
+
+    /// Window point of a drawn byte offset in a block's text.
+    fn point_at(rt: &Runtime<ReaderState>, idx: usize, offset: usize) -> (f32, f32) {
+        let key = format!("reader:text:{idx}");
+        let [x, y, w, h] = rect(rt, &key);
+        let mut line = y + 13.0;
+        while line < y + h {
+            if rt.text_offset_at(&key, x + w - 0.5, line).is_some_and(|end| end >= offset) {
+                let mut at = x + 0.5;
+                while at < x + w {
+                    if rt.text_offset_at(&key, at, line) == Some(offset) {
+                        return (at, line);
+                    }
+                    at += 1.5;
+                }
+            }
+            line += 11.0;
+        }
+        panic!("offset {offset} not on screen in block {idx}");
+    }
+
+    /// Drawn byte offset of an authored one.
+    fn drawn(rt: &Runtime<ReaderState>, idx: usize, authored: usize) -> usize {
+        let shell = &rt.state.reader;
+        let hidden: usize = shell.gloss_doc.cue_blocks[idx]
+            .iter()
+            .filter(|c| c.start < authored)
+            .map(|c| c.end - c.start)
+            .sum();
+        authored - hidden + highlight::marker_len(&shell.blocks[idx])
+    }
+
+    fn drag(rt: &mut Runtime<ReaderState>, from: (f32, f32), to: (f32, f32)) {
+        rt.pointer_move(from.0, from.1);
+        rt.frame(0.016);
+        rt.pointer_down(from.0, from.1);
+        rt.frame(0.016);
+        for step in 1..=8 {
+            let f = step as f32 / 8.0;
+            rt.pointer_move(from.0 + (to.0 - from.0) * f, from.1 + (to.1 - from.1) * f);
+            rt.frame(0.016);
+        }
+        rt.pointer_up(to.0, to.1);
+        settle(rt, 3);
+        // Let the double-click window lapse before the next press.
+        rt.frame(0.6);
+    }
+
+    fn block_with(rt: &Runtime<ReaderState>, needle: &str) -> usize {
+        rt.state
+            .reader
+            .blocks
+            .iter()
+            .position(|b| b.text.contains(needle))
+            .unwrap_or_else(|| panic!("no block has {needle:?}"))
+    }
+
+    /// Selects `needle` with a real drag.
+    fn select(rt: &mut Runtime<ReaderState>, needle: &str) -> usize {
+        let idx = block_with(rt, needle);
+        bring_up(rt, idx);
+        let start = rt.state.reader.blocks[idx].text.find(needle).unwrap();
+        let from = point_at(rt, idx, drawn(rt, idx, start));
+        let to = point_at(rt, idx, drawn(rt, idx, start + needle.len()));
+        drag(rt, from, to);
+        idx
+    }
+
+    fn mark(rt: &mut Runtime<ReaderState>, needle: &str) -> usize {
+        let idx = select(rt, needle);
+        letter(rt, "h");
+        idx
+    }
+
+    /// Text under every drawn highlight part, in document order.
+    fn highlighted(rt: &Runtime<ReaderState>) -> Vec<String> {
+        let shell = &rt.state.reader;
+        let mut parts: Vec<_> = shell.highlights.live_parts().map(|(_, p)| (p.block, p.range.clone())).collect();
+        parts.sort_by_key(|p| (p.0, p.1.start));
+        parts.into_iter().map(|(b, r)| shell.blocks[b].text[r].to_string()).collect()
+    }
+
+    fn topbar_label(rt: &Runtime<ReaderState>, key: &str) -> Option<String> {
+        rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).and_then(|e| e.label)
+    }
+
+    #[test]
+    fn launch_offers_no_highlight_or_focus_chrome() {
+        let mut rt = render_reader(ReaderShell::bundled(), (1280.0, 800.0));
+        settle(&mut rt, 4);
+        for prefix in ["reader:selection:", "reader:highlight:", "reader:topbar:focus", "reader:topbar:status"] {
+            assert!(!has(&rt, prefix), "{prefix} must not be mounted at launch");
+        }
+        for key in ["h", "H", "f", "F", "r", "R"] {
+            assert!(!consumes(&mut rt, key, rune::Mods::default()), "{key} has nothing to act on");
+        }
+        // Reading alone never brings Focus in.
+        read_actively(&mut rt, 16);
+        let read = rt.state.reader.pipeline.wear_state().styles();
+        assert!(read.iter().any(|s| s.read_wear_bps.0 >= focus::FOCUS_READ_WEAR_BPS));
+        assert!(!has(&rt, "reader:topbar:focus"));
+        assert!(!consumes(&mut rt, "f", rune::Mods::default()));
+        for idx in 0..rt.state.reader.blocks.len() {
+            assert!(has(&rt, &format!("reader:text:{idx}")), "block {idx} is selectable");
+        }
+    }
+
+    #[test]
+    fn ui_m5_drag_past_a_citation_selects_both_paragraphs_and_opens_nothing() {
+        for width in [1280.0, 760.0] {
+            let mut rt = render_reader(ReaderShell::bundled(), (width, 800.0));
+            settle(&mut rt, 4);
+            let before = block_rects(&rt);
+            let cite = rt.state.reader.gloss_doc.cue_blocks[1][0].clone();
+            assert_eq!(cite.display, "[1]");
+            let from = point_at(&rt, 1, drawn(&rt, 1, cite.start) - 24);
+            let to = point_at(&rt, 2, 40);
+            drag(&mut rt, from, to);
+            assert!(rt.state.reader.pipeline.gloss_state().entries().is_empty(), "no gloss opened");
+            assert!(!has(&rt, "reader:gloss:"), "no gloss card mounted");
+            assert_eq!(rt.state.reader.selection_toolbar, Some(SelectionAction::Highlight));
+            letter(&mut rt, "h");
+            let texts: Vec<_> = rt.state.reader.blocks[1..3].iter().map(|b| b.text.clone()).collect();
+            assert_eq!(highlighted(&rt), [&texts[0][cite.start - 24..], texts[1][..40].trim_end()], "the citation is included");
+            assert_eq!(rt.state.reader.highlights.items.len(), 1, "one highlight over two paragraphs");
+            assert_same_block_rects(&before, &block_rects(&rt));
+            assert_eq!(rt.live_only_warnings(), [] as [String; 0], "no drag left a stale view");
+            // The washed citation still opens.
+            rt.click("reader:cue:1:1");
+            settle(&mut rt, 24);
+            assert!(rt.state.reader.gloss_is_open(cite.gloss_id));
+        }
+    }
+
+    #[test]
+    fn toolbar_highlights_and_removes_and_hides_on_scroll() {
+        for width in [1280.0, 520.0] {
+            let mut rt = render_reader(ReaderShell::bundled(), (width, 800.0));
+            settle(&mut rt, 4);
+            let quote = "a small tax on attention";
+            let idx = select(&mut rt, quote);
+            let bar = rect(&rt, "reader:selection:toolbar");
+            let text = rect(&rt, &format!("reader:text:{idx}"));
+            assert!(bar[0] >= 0.0 && bar[0] + bar[2] <= width - SCROLLBAR_W && bar[1] > TOPBAR_H, "{bar:?}");
+            assert!(bar[1] + bar[3] < text[1] + text[3]);
+            assert_eq!(topbar_label(&rt, "reader:selection:highlight").as_deref(), Some("Highlight · H"));
+            // Scrolling puts the toolbar away; the selection stays usable.
+            rt.wheel_event(WheelEvent::new(0.0, -30.0).at(400.0, 420.0));
+            settle(&mut rt, 3);
+            assert!(!has(&rt, "reader:selection:"));
+            assert_eq!(rt.selected_text().as_deref(), Some(quote));
+            letter(&mut rt, "H");
+            assert_eq!(highlighted(&rt), [quote]);
+            assert_eq!(rt.selected_text(), None);
+
+            select(&mut rt, quote);
+            assert_eq!(topbar_label(&rt, "reader:selection:highlight").as_deref(), Some("Remove · H"));
+            rt.click("reader:selection:highlight");
+            settle(&mut rt, 3);
+            assert!(rt.state.reader.highlights.items.is_empty());
+            assert!(!has(&rt, "reader:selection:") && !has(&rt, "reader:topbar:focus"));
+        }
+        assert_eq!(toolbar_position([300.0, 60.0, 10.0, 28.0], [300.0, 88.0, 10.0, 28.0], 90.0, (760.0, 800.0)), (300.0, 122.0), "below when the top bar is in the way");
+        assert_eq!(toolbar_position([740.0, 300.0, 10.0, 28.0], [740.0, 300.0, 10.0, 28.0], 90.0, (760.0, 800.0)).0, 650.0);
+    }
+
+    #[test]
+    fn highlighted_blocks_keep_full_ink_in_skim() {
+        let mut rt = render_reader(ReaderShell::bundled(), (1280.0, 800.0));
+        settle(&mut rt, 4);
+        let idx = mark(&mut rt, "It is to place information where it");
+        let dim = (0..rt.state.reader.blocks.len())
+            .find(|&i| rt.state.reader.wear.structural[i].0 < 10_000)
+            .unwrap();
+        bring_up(&mut rt, dim);
+        let words: String = rt.state.reader.blocks[dim].text.split(' ').take(4).collect::<Vec<_>>().join(" ");
+        letter(&mut rt, "s");
+        settle(&mut rt, 20);
+        rt.pointer_move(1000.0, 500.0);
+        settle(&mut rt, 20);
+        assert!(block_ink(&rt, dim) < 0.5);
+        mark(&mut rt, &words);
+        rt.pointer_move(1000.0, 500.0);
+        settle(&mut rt, 30);
+        assert_eq!((block_ink(&rt, dim), block_ink(&rt, idx)), (1.0, 1.0));
+        // Clearing it lets the block dim again.
+        mark(&mut rt, &words);
+        rt.pointer_move(1000.0, 500.0);
+        settle(&mut rt, 30);
+        assert!(block_ink(&rt, dim) < 0.5);
+    }
+
+    #[test]
+    fn focus_keeps_an_outline_and_gives_manual_folds_back() {
+        let mut rt = render_reader(ReaderShell::bundled(), (1280.0, 800.0));
+        settle(&mut rt, 4);
+        let idx = mark(&mut rt, "It is to place information where it");
+        let h2: Vec<_> = rt.state.reader.sections.iter().copied().filter(|s| s.level == 2).collect();
+        // The first section holds the highlight; it and its neighbour are folded by hand.
+        assert!((h2[0].heading_index..=h2[0].fold_end_inclusive()).contains(&idx));
+        let manual: Vec<_> = h2[..2].iter().map(|s| (s.heading_index, s.fold_end_inclusive())).collect();
+        for s in &h2[..2] {
+            rt.update(|st, tx| st.reader.toggle_section_fold(s.heading_index, tx));
+            settle(&mut rt, 16);
+        }
+        let badges: Vec<_> = rt.elements().into_iter().filter(|e| e.key.as_deref().is_some_and(|k| k.contains("highlight-badge"))).filter_map(|e| e.label).collect();
+        assert_eq!(badges, ["1 highlight"]);
+
+        let targets = rt.state.reader.focus_targets();
+        rt.update(|st, tx| st.reader.set_skim(true, tx));
+        assert_eq!(rt.state.reader.focus_targets(), targets, "Skim never changes what Focus keeps");
+        rt.update(|st, tx| st.reader.set_skim(false, tx));
+        letter(&mut rt, "f");
+        assert_eq!(topbar_label(&rt, "reader:topbar:focus").as_deref(), Some("Focus, on"));
+        let headings: Vec<_> = targets.iter().filter_map(|&t| rt.state.reader.blocks[t].heading_level()).collect();
+        assert_eq!(headings, [1, 2, 3], "title, section, and subsection above the highlight");
+        for t in 0..rt.state.reader.blocks.len() {
+            assert_eq!(has(&rt, &format!("reader:text:{t}")), targets.contains(&t), "block {t}");
+        }
+        assert_projection_matches(&rt, "focus on");
+        let on_screen = rect(&rt, &format!("reader:block:{idx}"));
+        assert!(on_screen[1] + on_screen[3] > TOPBAR_H && on_screen[1] < 800.0, "the highlight stays in view");
+
+        // Highlighting more does not refold.
+        let folds = fold_ranges(&rt);
+        select(&mut rt, "The alternative");
+        letter(&mut rt, "h");
+        assert_eq!(fold_ranges(&rt), folds);
+        key(&mut rt, Key::Escape);
+        assert_eq!(fold_ranges(&rt), manual, "Esc gives both manual folds back");
+        // With nothing folded by hand, the highlight holds still while the page unfolds around it.
+        rt.update(|st, tx| st.reader.unfold_all_folds(tx));
+        settle(&mut rt, 20);
+        bring_up(&mut rt, idx);
+        letter(&mut rt, "f");
+        let focused = rect(&rt, &format!("reader:block:{idx}"))[1];
+        key(&mut rt, Key::Escape);
+        let unfolded = rect(&rt, &format!("reader:block:{idx}"))[1];
+        assert!((focused - unfolded).abs() < 0.6, "{focused} -> {unfolded}");
+        rt.update(|st, tx| {
+            st.reader.replace_folds(&manual);
+            st.reader.scroll_within_content(0.0, tx);
+            st.reader.sync_pipeline_live_values();
+            st.reader.note_fold_structure();
+        });
+        settle(&mut rt, 4);
+        assert!(rt.state.reader.focus.is_none() && rt.state.reader.highlights.has_live());
+        assert_projection_matches(&rt, "focus off");
+
+        // Opening a spine during Focus forgets the manual fold under it, but not the other.
+        letter(&mut rt, "f");
+        let over = rt.state.reader.pipeline.fold_state().folds().iter().find(|f| f.end_block >= manual[1].1).copied().unwrap();
+        rt.update(|st, tx| st.reader.unfold_fold(over.id, tx));
+        settle(&mut rt, 16);
+        letter(&mut rt, "F");
+        assert!((over.start_block..=over.end_block).contains(&manual[0].1), "it reached into both");
+        assert_eq!(fold_ranges(&rt), []);
+        rt.update(|st, tx| {
+            st.reader.toggle_focus(tx);
+            st.reader.focus = Some(FocusState { saved: vec![(3, 8), (13, 25), (31, 35)] });
+            st.reader.forget_saved_folds_in(12, 14);
+            assert_eq!(st.reader.focus.as_ref().unwrap().saved, [(3, 8), (31, 35)], "only what it touched");
+            st.reader.unfold_all_folds(tx);
+        });
+        settle(&mut rt, 20);
+
+        // `Unfold All` forgets everything.
+        letter(&mut rt, "f");
+        rt.click("reader:topbar:unfold-all");
+        settle(&mut rt, 20);
+        assert!(rt.state.reader.focus.is_none() && fold_ranges(&rt).is_empty());
+
+        // Clearing the last highlight ends Focus.
+        letter(&mut rt, "f");
+        assert!(rt.state.reader.focus.is_some());
+        let whole = rt.state.reader.blocks[idx].text.clone();
+        select(&mut rt, &whole);
+        letter(&mut rt, "h");
+        // The whole block was not highlighted yet, so the first press extends it.
+        select(&mut rt, &whole);
+        letter(&mut rt, "h");
+        assert!(rt.state.reader.focus.is_none() && fold_ranges(&rt).is_empty());
+        assert!(!has(&rt, "reader:topbar:focus"));
+    }
+
+    #[test]
+    fn layered_esc_clears_the_selection_first_and_never_a_highlight() {
+        let mut rt = render_reader(ReaderShell::bundled(), (1280.0, 800.0));
+        settle(&mut rt, 4);
+        mark(&mut rt, "It is to place information where it");
+        letter(&mut rt, "s");
+        letter(&mut rt, "f");
+        rt.click("reader:cue:9:1001");
+        settle(&mut rt, 20);
+        select(&mut rt, "Consider a notation such");
+        assert!(!has(&rt, "reader:selection:toolbar") || rt.selected_text().is_some());
+        let state = |rt: &Runtime<ReaderState>| {
+            let r = &rt.state.reader;
+            (rt.selected_text().is_some(), r.has_glosses(), r.focus.is_some(), r.wear.skim)
+        };
+        assert_eq!(state(&rt), (true, true, true, true));
+        for expected in [(false, true, true, true), (false, false, true, true), (false, false, false, true), (false, false, false, false)] {
+            key(&mut rt, Key::Escape);
+            settle(&mut rt, 20);
+            assert_eq!(state(&rt), expected);
+            assert_eq!(rt.state.reader.highlights.items.len(), 1);
+        }
+        for mods in [rune::Mods { ctrl: true, ..Default::default() }, rune::Mods { alt: true, ..Default::default() }] {
+            assert!(!consumes(&mut rt, "f", mods));
+        }
+    }
+
+    /// A Markdown file of its own that is deleted afterwards.
+    struct TempPaper(PathBuf);
+
+    impl TempPaper {
+        fn new(name: &str, text: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("jenson-{}-{name}.md", std::process::id()));
+            std::fs::write(&path, text).unwrap();
+            Self(path)
+        }
+        fn write(&self, text: &str) {
+            std::fs::write(&self.0, text).unwrap();
+        }
+        fn open(&self, width: f32) -> Runtime<ReaderState> {
+            let mut rt = render_reader(ReaderShell::from_path(&self.0), (width, 800.0));
+            settle(&mut rt, 4);
+            rt
+        }
+    }
+
+    impl Drop for TempPaper {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn swap_text(source: &str, from: &str, to: &str) -> String {
+        assert_eq!(source.matches(from).count(), 1, "{from:?}");
+        source.replace(from, to)
+    }
+
+    fn status(rt: &Runtime<ReaderState>) -> Option<String> {
+        topbar_label(rt, "reader:topbar:status")
+    }
+
+    #[test]
+    fn ui_m5_reload_reanchors_real_edits() {
+        let paper = TempPaper::new("reanchor", SAMPLE_PAPER);
+        let mut rt = paper.open(1280.0);
+        let moved = "That boundary matters because reading is situated.";
+        let reworded = "Every unnecessary interface element imposes a small tax on attention.";
+        let deleted = "It is to place information where it can be found when needed";
+        let kept = "Academic paper is rarely read the way";
+        let kept = if SAMPLE_PAPER.contains(kept) { kept } else { "paper is rarely read the wa" };
+        for quote in [kept, moved, reworded, deleted] {
+            mark(&mut rt, quote);
+        }
+        assert_eq!(rt.state.reader.highlights.items.len(), 4);
+        let edited = swap_text(SAMPLE_PAPER, moved, &format!("A paragraph that was not here before.\n\n{moved}"));
+        let edited = swap_text(&edited, "imposes a small tax on attention.", "imposes a very small tax on attention.");
+        let without = swap_text(&edited, deleted, "Consider this instead");
+        paper.write(&without);
+        letter(&mut rt, "r");
+        settle(&mut rt, 4);
+        assert!(rt.state.reader.blocks.iter().any(|b| b.text == "A paragraph that was not here before."));
+        let shown = rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|t| t.contains("not here before")));
+        assert!(shown, "the new text is on the page");
+        assert_eq!(status(&rt).as_deref(), Some("Reloaded · 1 approximate · 1 not found"));
+        let found = highlighted(&rt);
+        assert_eq!(found.len(), 3, "{found:?}");
+        assert_eq!(found[..2], [kept, moved]);
+        assert!(found[2].contains("very small tax"), "{found:?}");
+        let states: Vec<_> = rt.state.reader.highlights.items.iter().map(|h| h.parts[0].state).collect();
+        assert_eq!(states, [Match::Exact, Match::Exact, Match::Approximate, Match::Missing]);
+        assert_projection_matches(&rt, "reloaded");
+        assert_eq!(rt.elements().iter().filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("reader:highlight:"))).count(), 3);
+
+        paper.write(&edited);
+        letter(&mut rt, "R");
+        settle(&mut rt, 4);
+        assert_eq!(status(&rt).as_deref(), Some("Reloaded · 1 approximate"));
+        assert!(highlighted(&rt).iter().any(|t| t == deleted), "the passage is back");
+        // The message leaves by itself.
+        for _ in 0..70 {
+            rt.frame(0.1);
+        }
+        assert_eq!(status(&rt), None);
+    }
+
+    #[test]
+    fn reload_keeps_place_wear_skim_and_manual_folds() {
+        let paper = TempPaper::new("keeps", SAMPLE_PAPER);
+        for (width, focus) in [(1280.0, false), (760.0, true)] {
+            paper.write(SAMPLE_PAPER);
+            let mut rt = paper.open(width);
+            for tick in 0..70 {
+                rt.pointer_move(width - 30.0 + (tick % 2) as f32, 500.0);
+                rt.frame(0.1);
+            }
+            let read = rt.state.reader.pipeline.wear_state().read_ms(1).unwrap();
+            assert!(read >= 5_000);
+            mark(&mut rt, "It is to place information where it");
+            let h2: Vec<_> = rt.state.reader.sections.iter().copied().filter(|s| s.level == 2).collect();
+            for s in &h2[1..3] {
+                rt.update(|st, tx| st.reader.toggle_section_fold(s.heading_index, tx));
+                settle(&mut rt, 16);
+            }
+            letter(&mut rt, "s");
+            settle(&mut rt, 16);
+            if focus {
+                letter(&mut rt, "f");
+            } else {
+                bring_up(&mut rt, 10);
+            }
+            let folds = fold_ranges(&rt);
+            let place = rect(&rt, "reader:block:9");
+            // One block added above everything, and one near the very end.
+            let edited = swap_text(SAMPLE_PAPER, "That boundary matters", "Inserted near the top.\n\nThat boundary matters");
+            paper.write(&format!("{edited}\n\nInserted at the end.\n"));
+            letter(&mut rt, "r");
+            settle(&mut rt, 4);
+            let at = block_with(&rt, "Inserted near the top.");
+            assert!(at < 9);
+            assert_eq!(fold_ranges(&rt).len(), folds.len() + usize::from(focus && fold_ranges(&rt).len() > folds.len()));
+            if focus {
+                assert!(rt.state.reader.focus.is_some());
+                assert_eq!(rt.state.reader.focus.as_ref().unwrap().saved.len(), 2);
+                assert!(fold_ranges(&rt).iter().any(|r| (r.0..=r.1).contains(&at)), "the new block is folded");
+            } else {
+                assert_eq!(fold_ranges(&rt), folds.iter().map(|r| (r.0 + 1, r.1 + 1)).collect::<Vec<_>>());
+                let now = rect(&rt, "reader:block:10");
+                assert!((now[1] - place[1]).abs() < 1.0, "place moved from {place:?} to {now:?}");
+            }
+            assert_projection_matches(&rt, "reloaded with folds");
+            assert_eq!(rt.state.reader.pipeline.wear_state().read_ms(1), Some(read.max(rt.state.reader.pipeline.wear_state().read_ms(1).unwrap())));
+            assert!(rt.state.reader.wear.skim);
+            let dims = |i: &usize| rt.state.reader.wear.structural[*i].0 < 10_000 && rt.state.reader.wear.hovered_block != Some(*i);
+            let dim: Vec<_> = (1..rt.state.reader.blocks.len()).filter(dims).filter(|&i| has(&rt, &format!("reader:text:{i}"))).collect();
+            assert!(!dim.is_empty() || focus);
+            assert!(dim.iter().all(|&i| block_ink(&rt, i) < 0.75), "still dimmed, not fading in again");
+            if focus {
+                key(&mut rt, Key::Escape);
+                let headings: Vec<_> = fold_ranges(&rt).iter().map(|r| rt.state.reader.blocks[r.0].text.clone()).collect();
+                let wanted: Vec<_> = h2[1..3].iter().map(|s| ReaderShell::bundled().blocks[s.heading_index].text.clone()).collect();
+                assert_eq!(headings, wanted);
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_reload_keeps_the_page_and_highlights() {
+        let paper = TempPaper::new("fails", SAMPLE_PAPER);
+        let mut rt = paper.open(1280.0);
+        let quote = "a small tax on attention";
+        mark(&mut rt, quote);
+        for broken in [Some("  \n"), None] {
+            match broken {
+                Some(text) => paper.write(text),
+                None => std::fs::remove_file(&paper.0).unwrap(),
+            }
+            letter(&mut rt, "r");
+            assert_eq!(status(&rt).as_deref(), Some(reload::RELOAD_FAILED));
+            assert!(rt.state.reader.error.is_none() && has(&rt, "reader:block:45"));
+            assert_eq!(highlighted(&rt), [quote]);
+        }
+        // Unchanged text costs nothing.
+        paper.write(SAMPLE_PAPER);
+        rt.state.reader.perf.reset();
+        letter(&mut rt, "r");
+        assert_eq!(status(&rt).as_deref(), Some("Reloaded"));
+        assert_eq!((rt.state.reader.generation, rt.state.reader.perf.block_builds.get()), (0, 0));
+    }
+
+    #[test]
+    fn highlights_and_focus_are_fast_bounded_and_linear() {
+        // The same limits hold however long the paper is.
+        for copies in [1, 4] {
+            check_highlight_and_focus_limits(copies);
+        }
+    }
+
+    fn check_highlight_and_focus_limits(copies: usize) {
+        let text = format!("{SAMPLE_PAPER}\n\n").repeat(copies);
+        let paper = TempPaper::new(&format!("perf{copies}"), &text);
+        let mut rt = paper.open(1280.0);
+        println!("M5PERF {} blocks", rt.state.reader.blocks.len());
+        // Debug builds re-run some views to verify `live_only`; that is not the app's doing.
+        rt.check_live_only(false);
+        let idx = block_with(&rt, "It is to place information where it");
+        bring_up(&mut rt, idx);
+        let (from, to) = (point_at(&rt, idx, 20), point_at(&rt, idx, 60));
+        settle(&mut rt, 3);
+        let perf = |rt: &Runtime<ReaderState>| {
+            let p = &rt.state.reader.perf;
+            (p.view_calls.get(), p.block_builds.get(), p.measure_commits.get())
+        };
+        rt.state.reader.perf.reset();
+        rt.pointer_move(from.0, from.1);
+        rt.frame(0.016);
+        rt.pointer_down(from.0, from.1);
+        for step in 1..=30 {
+            let f = step as f32 / 30.0;
+            rt.pointer_move(from.0 + (to.0 - from.0) * f, from.1 + (to.1 - from.1) * f);
+            rt.frame(0.016);
+        }
+        println!("drag (views, block builds, measures): {:?}", perf(&rt));
+        assert_eq!(perf(&rt), (0, 0, 0), "dragging runs no view");
+        rt.pointer_up(to.0, to.1);
+        settle(&mut rt, 4);
+        println!("release: {:?}", perf(&rt));
+        assert!(perf(&rt).0 <= 3 && perf(&rt).1 == 0);
+
+        rt.state.reader.perf.reset();
+        letter(&mut rt, "h");
+        println!("highlight: {:?}", perf(&rt));
+        assert!(perf(&rt).0 <= 3);
+        assert_eq!((perf(&rt).1, perf(&rt).2), (1, 0), "only the highlighted block rebuilds");
+
+        for (name, ticks) in [("focus on", 0), ("focus off", 0)] {
+            rt.state.reader.perf.reset();
+            letter(&mut rt, "f");
+            println!("{name}: {:?}, view {} us", perf(&rt), rt.state.reader.perf.view_ns.get() / 1000);
+            assert!(perf(&rt).0 <= 4, "{name}");
+            assert_eq!(perf(&rt).2, 0);
+            assert_eq!(rt.state.reader.perf.fold_step_ticks.get(), ticks, "{name} is instant");
+        }
+        settle(&mut rt, 4);
+        rt.state.reader.perf.reset();
+        settle(&mut rt, 60);
+        println!("idle: {:?}", perf(&rt));
+        assert_eq!(perf(&rt), (0, 0, 0));
+        assert_eq!(rt.state.reader.highlights.resolve_passes, 0, "nothing resolves until a reload");
+
+        paper.write(&format!("{text}One more line.\n"));
+        rt.state.reader.perf.reset();
+        letter(&mut rt, "r");
+        settle(&mut rt, 60);
+        let blocks = rt.state.reader.blocks.len() as u32;
+        println!("reload: {:?} of {blocks} blocks", perf(&rt));
+        assert_eq!(rt.state.reader.highlights.resolve_passes, 1, "anchors resolve once per reload");
+        assert!(perf(&rt).0 <= 6 && perf(&rt).1 <= 2 * blocks && perf(&rt).2 == 1, "{:?}", perf(&rt));
+    }
+
+    #[test]
+    fn reload_holds_the_first_block_when_the_highlighted_one_is_gone() {
+        let paper = TempPaper::new("place", SAMPLE_PAPER);
+        let mut rt = paper.open(1280.0);
+        let quote = "It is to place information where it";
+        let idx = mark(&mut rt, quote);
+        let first = rt.state.reader.first_on_screen(|_| true).unwrap();
+        assert!(first < idx, "another block leads the page");
+        let before = rect(&rt, &format!("reader:block:{first}"))[1];
+        let whole = SAMPLE_PAPER.lines().find(|l| l.contains(quote)).unwrap();
+        let edited = swap_text(SAMPLE_PAPER, &format!("{whole}\n"), "");
+        let lead = "A scientific paper is rarely read";
+        paper.write(&swap_text(&edited, lead, &format!("Inserted near the top.\n\n{lead}")));
+        letter(&mut rt, "r");
+        settle(&mut rt, 4);
+        assert_eq!(status(&rt).as_deref(), Some("Reloaded · 1 not found"));
+        let after = rect(&rt, &format!("reader:block:{}", first + 1))[1];
+        assert!((before - after).abs() < 1.0, "{before} -> {after}");
     }
 }
