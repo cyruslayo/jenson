@@ -36,7 +36,7 @@ Use `Block.text` for every `span-anchor` call, never `Block.label`.
 
 ### 2.1 Selection Toolbar
 * On release of a non-empty selection, mount `reader:selection:toolbar` above the first selected line, or below the last line when there is no room under the top bar. Clamp it inside the window.
-* One quiet text action, `Highlight · H`, in `11.5 px` `IBM Plex Sans` Medium on paper with a hairline border. It reads `Remove · H` when the whole selection is already highlighted.
+* One quiet text action, `Highlight · H`, in `11.5 px` `IBM Plex Sans` Medium on paper with a `#CFC8BA` hairline border and a soft warm shadow (`0 2px 8px rgba(34, 28, 22, 0.10)`), so it floats clearly above the prose it covers. It reads `Remove · H` when the whole selection is already highlighted.
 * Position it from `cx.selection_rects()`, read **only while the toolbar is mounted**, because that read re-runs the view whenever the boxes move.
 * Set `.keeps_text_selection()` so pressing the toolbar does not clear the selection first.
 * Scrolling hides the toolbar but keeps the selection, so `H` still works.

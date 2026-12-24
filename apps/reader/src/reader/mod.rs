@@ -2840,6 +2840,11 @@ fn toolbar_position(first: [f32; 4], last: [f32; 4], width: f32, window: (f32, f
     (first[0].clamp(TOOLBAR_EDGE, max_x), y.clamp(min_y, max_y))
 }
 
+/// Firmer than `hairline()`: the toolbar covers prose, so its edge has to read against text.
+fn toolbar_border() -> Color {
+    Color::srgb(0xCFC8BA)
+}
+
 fn render_selection_toolbar(action: SelectionAction, rects: &[[f32; 4]], window: (f32, f32)) -> Option<El> {
     let (&first, &last) = (rects.first()?, rects.last()?);
     let label = action.label();
@@ -2851,7 +2856,13 @@ fn render_selection_toolbar(action: SelectionAction, rects: &[[f32; 4]], window:
             .w(width)
             .h(TOOLBAR_H)
             .fill(paper())
-            .border(1.0, hairline())
+            .border(1.0, toolbar_border())
+            .box_shadow(rune::Shadow {
+                y: 2.0,
+                blur: 8.0,
+                color: Color::srgb(0x221C16).alpha(0.10),
+                ..Default::default()
+            })
             .radius(4.0)
             .role("toolbar")
             .label("Selection")
