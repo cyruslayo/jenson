@@ -15,6 +15,7 @@
 * Rune then provides drag, double-click word, triple-click paragraph, `Shift+click` extend, and `Ctrl+C`. Do not reimplement these.
 * Selection wash: cool sage-grey `#DDE0D6` via `.selection_color`, so it reads as different from a warm saved highlight (§3). Muted `#666057` text on it must also keep WCAG AA contrast.
 * Listen with `on_selection_change` on the column. While `dragging()` is true, call `tx.live_only()` so a drag causes no view commits.
+* **Known limit:** a drag that *starts on* a citation or glossary cue selects nothing, because the cue owns that press. It must not open the gloss either. To include a cue, start just before it. Do not make cues selectable to work around this: they are separate text elements, so copied text and selection order would be wrong.
 * Cue clicks, chevron clicks, hover-to-restore, and `S`/scroll keys keep working while text is selectable.
 
 ### 1.1 Displayed vs Authored Bytes (Required Mapping)
@@ -55,7 +56,7 @@ Use `Block.text` for every `span-anchor` call, never `Block.label`.
 * Draw with `El::text_highlight(TextHighlight::new(range, color))`. It only affects paint, so line breaks and block heights must not change.
 * Do **not** use `Span::bg`, `Span::underline`, or `SpanBox`, which can affect layout.
 * Color: soft ochre `#EBCB7A` at about `0.45` alpha, `2 px` radius. Text stays full ink and must keep WCAG AA contrast.
-* A cue inside a highlight gets the same wash, so the highlight does not appear broken around `[1]` or `α`.
+* **Paint cues inside a highlight yourself.** `TextHighlight` skips the inline cue slot and rounds the corners on both sides, leaving a visible hole around `θ`. Give the cue the same wash at the same height, with no gap or rounded corners where they meet.
 * Add a per-block highlight signature to the `reader:block:{idx}` memo key beside `cue_sig`. Adding or removing a highlight rebuilds **only the affected blocks**.
 * In Skim Mode, blocks with a highlight stay at `100%` ink, the same way open-gloss anchors do in `sync_skim_inputs`.
 * A fold spine hiding highlights adds a quiet count, e.g. `· 2 highlights`. Count distinct highlights, not `folded_anchor_count`, which counts one anchor per block.
@@ -134,6 +135,8 @@ Use `Block.text` for every `span-anchor` call, never `Block.label`.
 4. Else sections folded → unfold all.
 5. Else Skim Mode on → turn it off.
 
+Rune does not clear the selection on `Esc`, so step 1 must call `tx.clear_text_selection()`.
+
 `Esc` never deletes a highlight.
 
 ## 7. Performance Guardrails
@@ -154,14 +157,18 @@ Preserve all Milestone 1–4 keys and add:
 * `reader:topbar:focus` — mounted only when a highlight is on the page
 * `reader:topbar:status` — short-lived reload message
 
-## 9. Check Before Building
+## 9. Rune Behaviour Checks (Done)
 
-These come from reading Rune's source and have not been tried in the reader. Settle each with a small headless test first:
-1. A drag starting on or crossing an inline cue selects the prose around it and does not open the gloss.
-2. `Shift+click` extends a selection across blocks. If headless scripts cannot hold `Shift` during a click, cover this with a `Runtime` test.
-3. `H`, `F`, and `Esc` reach the app's `on_key` while text is selected.
-4. `TextHighlight` keys show up in `--tree` output. If not, assert highlights through `Runtime` tests and screenshots.
-5. A selection survives the view commit that mounts the toolbar.
+Run against a throwaway prototype of the real reader before implementation, using real pointer and key input.
+
+| Check | Result |
+|---|---|
+| Drag across a cue | **Pass.** Selects the prose and the cue, opens no gloss, rebuilds no blocks, and moves nothing. Tested on `θ` and `α` cues at `1280` and `760` px. |
+| Drag starting on a cue | **Limit.** Selects nothing and opens no gloss (§1). A plain click, or one that slips `2 px`, still opens it. |
+| `Shift+click` across blocks | **Pass.** Scripts can do this too: `{"hold":"shift"}`, a `click`, then `{"hold":""}`. |
+| Keys while text is selected | **Pass.** `H`, `F`, `R`, `S`, `Esc`, and the scroll keys all reach `on_key`. Rune leaves clearing the selection on `Esc` to the app (§6). |
+| Highlight keys in `--tree` | **Pass.** `reader:highlight:*` appears with a rect, and `selected` holds the selected text. |
+| Selection survives the toolbar | **Pass.** It survives the toolbar mounting, being pressed, and page scrolling. The handler reads the full selection. |
 
 ## 10. 4-Layer UI Test Plan
 
