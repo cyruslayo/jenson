@@ -111,6 +111,72 @@ fn opening_prose<'a>(blocks: &'a [Block], range: &SectionRange) -> Option<&'a st
     None
 }
 
+/// Gap kept between the hover peek card and an open margin card.
+const PEEK_OPEN_CARD_GAP: f32 = 8.0;
+/// Maximum vertical distance the hover peek may move from its spine-aligned slot to avoid
+/// covering an open margin card.
+const PEEK_AVOID_SHIFT_MAX: f32 = 192.0;
+
+/// Places the Option A hover peek card in margin-lane flow coordinates.
+///
+/// The desired slot is first clamped inside the visible viewport range so a spine near the
+/// bottom of the window never shows a clipped peek. If an open margin card already occupies
+/// that slot, the nearest collision-free gap within `PEEK_AVOID_SHIFT_MAX` is used instead;
+/// when no such gap exists the peek is suppressed (`None`) rather than covering the card.
+pub fn place_peek_y(
+    desired_y: f32,
+    card_h: f32,
+    min_y: f32,
+    max_y: f32,
+    occupied: &[(f32, f32)],
+) -> Option<f32> {
+    if !desired_y.is_finite()
+        || !card_h.is_finite()
+        || card_h <= 0.0
+        || !min_y.is_finite()
+        || !max_y.is_finite()
+        || max_y < min_y
+    {
+        return None;
+    }
+    let base = desired_y.clamp(min_y, max_y);
+    let collides = |y: f32| {
+        occupied.iter().any(|&(top, bottom)| {
+            top.is_finite()
+                && bottom.is_finite()
+                && y < bottom + PEEK_OPEN_CARD_GAP
+                && y + card_h > top - PEEK_OPEN_CARD_GAP
+        })
+    };
+    if !collides(base) {
+        return Some(base);
+    }
+    let mut best: Option<f32> = None;
+    let mut consider = |candidate: f32| {
+        if !candidate.is_finite()
+            || candidate < min_y
+            || candidate > max_y
+            || (candidate - base).abs() > PEEK_AVOID_SHIFT_MAX
+            || collides(candidate)
+        {
+            return;
+        }
+        if best.is_none_or(|current| {
+            (candidate - base).abs() < (current - base).abs()
+        }) {
+            best = Some(candidate);
+        }
+    };
+    for &(top, bottom) in occupied {
+        if !top.is_finite() || !bottom.is_finite() {
+            continue;
+        }
+        consider(top - PEEK_OPEN_CARD_GAP - card_h);
+        consider(bottom + PEEK_OPEN_CARD_GAP);
+    }
+    best
+}
+
 /// Builds a cleanly ellipsized 2-3 line preview of the folded section's opening prose for the
 /// Option A margin peek card. Returns `(text, line_count)`; `line_count` is bounded by
 /// `max_lines` and fits `max_width` in the bundled Source Serif 4 Regular metrics at `size`.
@@ -287,5 +353,20 @@ mod tests {
             "peek must fit within 3 wrapped lines: {text:?}"
         );
         assert!(!text.contains("Second paragraph"));
+    }
+
+    #[test]
+    fn peek_placement_clamps_to_viewport_and_avoids_open_margin_cards() {
+        let empty: [(f32, f32); 0] = [];
+        assert_eq!(place_peek_y(558.0, 136.0, 4.0, 620.0, &empty), Some(558.0));
+        // A spine near the bottom clamps the peek up so the whole card stays readable.
+        assert_eq!(place_peek_y(760.0, 136.0, 4.0, 620.0, &empty), Some(620.0));
+        // An open margin card overlapping the aligned slot pushes the peek to the nearest
+        // collision-free gap (708 = card bottom 700 + 8 gap) rather than covering it.
+        let occupied = [(600.0, 700.0)];
+        assert_eq!(place_peek_y(620.0, 136.0, 4.0, 900.0, &occupied), Some(708.0));
+        // When every nearby slot is occupied the peek is suppressed cleanly.
+        let blocked = [(0.0, 1000.0)];
+        assert_eq!(place_peek_y(200.0, 136.0, 4.0, 900.0, &blocked), None);
     }
 }

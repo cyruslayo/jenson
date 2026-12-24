@@ -2429,6 +2429,7 @@ fn render_fold_spine(
     }
 
     let surface = row()
+        .key(format!("reader:fold:spine:surface:{}", id.0))
         .w_full()
         .h(FOLD_SURFACE_H)
         .px(14.0)
@@ -2486,9 +2487,25 @@ fn render_fold_spine(
     spine
 }
 
-/// Option A zero-shift hover peek card: read-only preview of the folded section placed out of
-/// flow in the right margin lane, aligned level with the hovered fold spine.
-fn render_fold_peek(shell: &ReaderShell, id: FoldId, peek_y: f32) -> El {
+/// Extracted copy and height for an Option A hover peek card.
+struct FoldPeekSpec {
+    title: String,
+    body: String,
+    lines: usize,
+}
+
+impl FoldPeekSpec {
+    fn card_height(&self) -> f32 {
+        2.0 * PEEK_PAD
+            + PEEK_HEADER_H
+            + PEEK_GAP
+            + (self.lines.max(1) as f32) * PEEK_BODY_LH
+            + PEEK_GAP
+            + PEEK_FOOTER_H
+    }
+}
+
+fn fold_peek_spec(shell: &ReaderShell, id: FoldId) -> FoldPeekSpec {
     let fold = shell
         .pipeline
         .fold_state()
@@ -2518,13 +2535,21 @@ fn render_fold_peek(shell: &ReaderShell, id: FoldId, peek_y: f32) -> El {
         ),
         None => (String::new(), 0),
     };
-    let lines = lines.max(1);
-    let card_h = 2.0 * PEEK_PAD
-        + PEEK_HEADER_H
-        + PEEK_GAP
-        + (lines as f32) * PEEK_BODY_LH
-        + PEEK_GAP
-        + PEEK_FOOTER_H;
+    FoldPeekSpec {
+        title,
+        body,
+        lines,
+    }
+}
+
+/// Option A zero-shift hover peek card: read-only preview of the folded section placed out of
+/// flow in the right margin lane, aligned level with the hovered fold spine.
+fn render_fold_peek(id: FoldId, peek_y: f32, spec: &FoldPeekSpec) -> El {
+    let body_text = if spec.body.is_empty() {
+        "…".to_string()
+    } else {
+        spec.body.clone()
+    };
     let header = row()
         .w_full()
         .h(PEEK_HEADER_H)
@@ -2537,16 +2562,11 @@ fn render_fold_peek(shell: &ReaderShell, id: FoldId, peek_y: f32) -> El {
                 .color(secondary_ink()),
         )
         .child(
-            text(title.as_str())
+            text(spec.title.as_str())
                 .font(serif_font(13.0, 500.0, 16.0))
                 .color(card_body_ink())
                 .truncate(),
         );
-    let body_text = if body.is_empty() {
-        "…".to_string()
-    } else {
-        body
-    };
     let body_el = text(body_text.as_str())
         .font(serif_font(PEEK_BODY_SIZE, 400.0, PEEK_BODY_LH))
         .color(peek_body_ink())
@@ -2559,7 +2579,7 @@ fn render_fold_peek(shell: &ReaderShell, id: FoldId, peek_y: f32) -> El {
     col()
         .key(format!("reader:fold:peek:{}", id.0))
         .w(gloss::MARGIN_CARD_W)
-        .h(card_h)
+        .h(spec.card_height())
         .absolute(0.0, peek_y)
         .px(PEEK_PAD)
         .py(PEEK_PAD)
@@ -2570,7 +2590,7 @@ fn render_fold_peek(shell: &ReaderShell, id: FoldId, peek_y: f32) -> El {
         .instant_changes()
         .motion(Spring::NONE)
         .role("note")
-        .label(format!("PEEK · {title}"))
+        .label(format!("PEEK · {}", spec.title))
         .child(header)
         .child(body_el)
         .child(footer)
@@ -2644,7 +2664,7 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
     let progress_text = format!("{}%", progress_percent(shell.scroll_y, max_scroll));
     let progress_w = 44.0;
     let header_gap = 12.0;
-    let right_in_lane = has_open_gloss && margin_mode;
+    let right_in_lane = (has_open_gloss || has_folds) && margin_mode;
     let title_w = if right_in_lane {
         (geom.column_w - header_gap - progress_w).max(80.0)
     } else {
@@ -3013,7 +3033,7 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
             }
         }
         if let Some(hovered_id) = shell.hovered_spine
-            && let Some((peek_y, fold_id)) =
+            && let Some((desired_y, fold_id)) =
                 layout.fold_layout().segments().iter().find_map(|seg| match seg.kind {
                     SegmentKind::Fold { id, .. } if id.0 == hovered_id => Some((
                         origin_offset + seg.screen_y0.0.to_f32_px() + FOLD_SURFACE_BREATH,
@@ -3028,7 +3048,22 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
                 .iter()
                 .any(|fold| fold.id == fold_id && fold.target_bps.0 > 0)
         {
-            lane = lane.child(render_fold_peek(shell, fold_id, peek_y));
+            let spec = fold_peek_spec(shell, fold_id);
+            let card_h = spec.card_height();
+            let visible_top = shell.scroll_y.max(0.0);
+            let min_y = visible_top + 4.0;
+            let max_y = visible_top + scroll_h - card_h - 4.0;
+            let occupied: Vec<(f32, f32)> = slots
+                .iter()
+                .filter(|slot| slot.rect[3] > 0.5)
+                .map(|slot| (slot.rect[1], slot.rect[1] + slot.rect[3]))
+                .collect();
+            if max_y >= min_y
+                && let Some(peek_y) =
+                    fold::place_peek_y(desired_y, card_h, min_y, max_y, &occupied)
+            {
+                lane = lane.child(render_fold_peek(fold_id, peek_y, &spec));
+            }
         }
         content_row = content_row.child(el().w(gloss::MARGIN_GUTTER)).child(lane);
     }
@@ -4385,6 +4420,18 @@ mod tests {
             spine[1] + spine[3] <= next_h2[1] + 0.05,
             "fold spine must sit cleanly above the next H2 without overlap: {spine:?} / {next_h2:?}"
         );
+        let surface = element_rect(&rt, "reader:fold:spine:surface:0")
+            .expect("fold spine surface child");
+        assert!(
+            (surface[2] - 660.0).abs() < 0.05 && (surface[3] - 40.0).abs() < 0.05,
+            "spine surface must be 660x40: {surface:?}"
+        );
+        assert!(
+            (next_h2[1] - (surface[1] + surface[3]) - 12.0).abs() < 0.05,
+            "next H2 must sit 12px below the spine surface hairline: surface bottom {}, H2 top {}",
+            surface[1] + surface[3],
+            next_h2[1]
+        );
         assert!(rt.elements().iter().all(|e| !e.text_cut));
         let folded_nodes = rt.elements().len();
 
@@ -4439,5 +4486,183 @@ mod tests {
             wall_ms < wall_budget_ms,
             "fold cycle wall-clock stayed within the debug-safe bound ({wall_budget_ms} ms): {wall_ms} ms"
         );
+    }
+
+    #[test]
+    fn heading_to_chevron_hover_has_no_dead_zone() {
+        let mut rt = render_reader(ReaderShell::bundled(), (1280.0, 800.0));
+        settle(&mut rt, 4);
+        let heading = element_rect(&rt, "reader:block:3").expect("heading 3");
+        let col = element_rect(&rt, "reader:column").expect("column");
+        let y = heading[1] + heading[3] * 0.5;
+        let xs = [
+            heading[0] + 24.0,
+            col[0] + 2.0,
+            col[0] - 0.25,
+            col[0] - 6.0,
+            col[0] - 18.0,
+            col[0] - 20.0,
+        ];
+        for x in xs {
+            rt.pointer_move(x, y);
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            let toggle = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("reader:fold:toggle:3"))
+                .expect("hover toggle target");
+            assert!(
+                toggle.opacity > 0.99,
+                "chevron blinked out crossing the heading/gutter path at x={x} (column x={}): opacity {}",
+                col[0],
+                toggle.opacity
+            );
+        }
+        rt.click("reader:fold:toggle:3");
+        settle(&mut rt, 24);
+        assert!(element_rect(&rt, "reader:fold:spine:0").is_some());
+    }
+
+    #[test]
+    fn spine_hover_peek_tracks_scroll_and_stays_inside_viewport_near_bottom() {
+        let mut rt = render_reader(ReaderShell::bundled(), (1280.0, 800.0));
+        settle(&mut rt, 4);
+        click_fold_toggle(&mut rt, 3);
+        rt.wheel_event(WheelEvent::new(0.0, -300.0).at(640.0, 420.0));
+        settle(&mut rt, 4);
+        let spine = element_rect(&rt, "reader:fold:spine:0").expect("spine after scroll");
+        assert!(
+            spine[1] > 40.0 && spine[1] + spine[3] < 800.0,
+            "spine must remain visible at mid-document scroll: {spine:?}"
+        );
+        hover_key(&mut rt, "reader:fold:spine:0");
+        settle(&mut rt, 2);
+        let peek = element_rect(&rt, "reader:fold:peek:0").expect("mid-scroll peek");
+        assert!(
+            (peek[1] - (spine[1] + FOLD_SURFACE_BREATH)).abs() < 0.05,
+            "peek must track the spine under scroll: spine {spine:?}, peek {peek:?}"
+        );
+        assert!(
+            peek[1] >= 40.0 && peek[1] + peek[3] <= 800.05,
+            "mid-scroll peek must stay readable inside the viewport: {peek:?}"
+        );
+        assert!(
+            rt.elements().iter().all(|e| !e.text_cut),
+            "folded mid-scroll state must keep the running title and peek untruncated: {:?}",
+            rt.elements()
+                .into_iter()
+                .filter(|e| e.text_cut)
+                .map(|e| e.key.or(e.text))
+                .collect::<Vec<_>>()
+        );
+
+        // Fold Section 2 while its heading sits near the bottom edge at scroll y=1100.
+        let mut rt = render_reader(ReaderShell::bundled(), (1280.0, 800.0));
+        settle(&mut rt, 4);
+        rt.wheel_event(WheelEvent::new(0.0, -1100.0).at(640.0, 420.0));
+        settle(&mut rt, 4);
+        hover_key(&mut rt, "reader:block:13");
+        rt.click("reader:fold:toggle:13");
+        settle(&mut rt, 24);
+        let spine = element_rect(&rt, "reader:fold:spine:0").expect("Section 2 spine");
+        assert!(
+            spine[1] + spine[3] > 660.0 && spine[1] + spine[3] <= 800.05,
+            "Section 2 spine should sit near the bottom edge: {spine:?}"
+        );
+        hover_key(&mut rt, "reader:fold:spine:0");
+        settle(&mut rt, 2);
+        let peek = element_rect(&rt, "reader:fold:peek:0").expect("near-bottom peek");
+        assert!(
+            peek[1] >= 40.0 && peek[1] + peek[3] <= 800.05,
+            "near-bottom spine must clamp its peek inside the viewport rather than clipping: spine {spine:?}, peek {peek:?}"
+        );
+        assert!(
+            peek[1] <= spine[1] + spine[3] && peek[1] + peek[3] >= spine[1],
+            "clamped peek must stay near the hovered spine: spine {spine:?}, peek {peek:?}"
+        );
+    }
+
+    #[test]
+    fn spine_hover_peek_never_covers_open_margin_cards() {
+        let mut rt = render_reader(ReaderShell::bundled(), (1280.0, 800.0));
+        settle(&mut rt, 4);
+        rt.click("reader:cue:2:2");
+        settle(&mut rt, 24);
+        rt.click("reader:gloss:cue:2:3");
+        settle(&mut rt, 24);
+        let cards: Vec<[f32; 4]> = ["reader:gloss:margin:2", "reader:gloss:margin:3"]
+            .iter()
+            .map(|key| {
+                element_rect(&rt, key)
+                    .unwrap_or_else(|| panic!("expected open margin card {key}"))
+            })
+            .collect();
+        click_fold_toggle(&mut rt, 3);
+        let spine = element_rect(&rt, "reader:fold:spine:0").expect("folded Section 1 spine");
+        assert!(spine[1] < cards[0][1] + cards[0][3] || cards[1][1] < spine[1] + spine[3]);
+        hover_key(&mut rt, "reader:fold:spine:0");
+        settle(&mut rt, 2);
+        assert_eq!(rt.state.reader.hovered_spine, Some(0));
+        if let Some(peek) = element_rect(&rt, "reader:fold:peek:0") {
+            for card in &cards {
+                let overlaps = peek[1] < card[1] + card[3] + 8.0
+                    && peek[1] + peek[3] > card[1] - 8.0;
+                assert!(
+                    !overlaps,
+                    "peek must not cover an open margin card: peek {peek:?}, card {card:?}"
+                );
+            }
+            assert!(
+                peek[1] >= 40.0 && peek[1] + peek[3] <= 800.05,
+                "avoidance placement must keep peek inside viewport: {peek:?}"
+            );
+        } else {
+            assert!(
+                element_rect(&rt, "reader:fold:spine:0").is_some(),
+                "suppressed peek must leave the spine hover target intact"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_h3_then_parent_h2_fold_merges_canonically_and_unfolds_cleanly() {
+        let mut rt = render_reader(ReaderShell::bundled(), (1280.0, 800.0));
+        settle(&mut rt, 4);
+        rt.wheel_event(WheelEvent::new(0.0, -1600.0).at(640.0, 420.0));
+        settle(&mut rt, 4);
+        let baseline = block_rects(&rt);
+        hover_key(&mut rt, "reader:block:16");
+        rt.click("reader:fold:toggle:16");
+        settle(&mut rt, 24);
+        assert!(element_rect(&rt, "reader:fold:spine:0").is_some());
+        assert!(element_rect(&rt, "reader:block:16").is_none());
+        let r13 = element_rect(&rt, "reader:block:13").expect("Section 2 H2 visible");
+        assert!(
+            r13[1] >= 40.0 && r13[1] < 800.0,
+            "Section 2 heading must stay in view: {r13:?}"
+        );
+        hover_key(&mut rt, "reader:block:13");
+        rt.click("reader:fold:toggle:13");
+        settle(&mut rt, 24);
+        assert_eq!(
+            rt.state.reader.pipeline.fold_state().folds().len(),
+            1,
+            "nested H3 fold must merge into one canonical parent fold"
+        );
+        let fold = rt.state.reader.pipeline.fold_state().folds()[0];
+        assert_eq!((fold.start_block, fold.end_block), (13, 25));
+        assert!(element_rect(&rt, "reader:fold:spine:0").is_some());
+        for k in 13..=25 {
+            assert!(
+                element_rect(&rt, &format!("reader:block:{k}")).is_none(),
+                "folded parent must hide block {k}"
+            );
+        }
+        rt.click("reader:fold:spine:0");
+        settle(&mut rt, 24);
+        assert!(rt.state.reader.pipeline.fold_state().folds().is_empty());
+        assert_same_block_rects(&baseline, &block_rects(&rt));
+        assert!(rt.elements().iter().all(|e| !e.text_cut));
     }
 }
