@@ -158,7 +158,7 @@ jobs:
         with:
           shared-key: rune-headless-windows
           cache-on-failure: true
-      - name: Run Rune headless smoke, fold, gloss, pipeline, saliency, ui-m1, and ui-m2 shell captures
+      - name: Run Rune headless smoke, fold, gloss, pipeline, saliency, and ui-m1 through ui-m4 shell captures
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path verification/out | Out-Null
@@ -206,6 +206,14 @@ jobs:
           cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --script verification/fixtures/ui_m3_fold_with_gloss.script.json --tree verification/out/ui_m3_fold_with_gloss_unfolded.tree.json --at 2.2 --size 1280x800
           cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --script verification/fixtures/ui_m3_narrow_fold.script.json --snap verification/out/ui_m3_narrow_fold.png --tree verification/out/ui_m3_narrow_fold.tree.json --at 1.4 --size 1280x800
           cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --script verification/fixtures/ui_m3_narrow_fold_and_esc.script.json --snap verification/out/ui_m3_narrow_fold_and_esc.png --tree verification/out/ui_m3_narrow_fold_and_esc.tree.json --at 2.2 --size 1280x800
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --script verification/fixtures/ui_m4_skim_active.script.json --tree verification/out/ui_m4_skim_baseline.tree.json --at 0.25 --size 1280x800
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --script verification/fixtures/ui_m4_skim_active.script.json --snap verification/out/ui_m4_skim_active.png --tree verification/out/ui_m4_skim_active.tree.json --at 0.9 --size 1280x800
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --script verification/fixtures/ui_m4_skim_hover_restore.script.json --tree verification/out/ui_m4_skim_hover_baseline.tree.json --at 0.25 --size 1280x800
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --script verification/fixtures/ui_m4_skim_hover_restore.script.json --snap verification/out/ui_m4_skim_hover_restore.png --tree verification/out/ui_m4_skim_hover_restore.tree.json --at 1.4 --size 1280x800
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --script verification/fixtures/ui_m4_wear_marks.script.json --snap verification/out/ui_m4_wear_marks.png --tree verification/out/ui_m4_wear_marks.tree.json --at 15 --size 1280x800
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --script verification/fixtures/ui_m4_narrow_skim.script.json --tree verification/out/ui_m4_narrow_baseline.tree.json --at 0.25 --size 760x800
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --script verification/fixtures/ui_m4_narrow_skim.script.json --snap verification/out/ui_m4_narrow_skim.png --tree verification/out/ui_m4_narrow_skim.tree.json --at 0.9 --size 760x800
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --script verification/fixtures/ui_m4_narrow_skim_and_esc.script.json --snap verification/out/ui_m4_narrow_skim_and_esc.png --tree verification/out/ui_m4_narrow_skim_and_esc.tree.json --at 1.6 --size 760x800
 
           $expected = @(
             "m0_smoke.png", "m0_smoke.json", "scene_fold.png", "scene_fold.json",
@@ -243,7 +251,15 @@ jobs:
             "ui_m3_fold_with_gloss.png", "ui_m3_fold_with_gloss.tree.json",
             "ui_m3_fold_with_gloss_unfolded.tree.json",
             "ui_m3_narrow_fold.png", "ui_m3_narrow_fold.tree.json",
-            "ui_m3_narrow_fold_and_esc.png", "ui_m3_narrow_fold_and_esc.tree.json"
+            "ui_m3_narrow_fold_and_esc.png", "ui_m3_narrow_fold_and_esc.tree.json",
+            "ui_m4_skim_baseline.tree.json",
+            "ui_m4_skim_active.png", "ui_m4_skim_active.tree.json",
+            "ui_m4_skim_hover_baseline.tree.json",
+            "ui_m4_skim_hover_restore.png", "ui_m4_skim_hover_restore.tree.json",
+            "ui_m4_wear_marks.png", "ui_m4_wear_marks.tree.json",
+            "ui_m4_narrow_baseline.tree.json",
+            "ui_m4_narrow_skim.png", "ui_m4_narrow_skim.tree.json",
+            "ui_m4_narrow_skim_and_esc.png", "ui_m4_narrow_skim_and_esc.tree.json"
           )
           foreach ($f in $expected) {
             $p = "verification/out/$f"
@@ -814,6 +830,92 @@ jobs:
               if ([Math]::Abs($b.rect[$i] - $r2[$i]) -gt 0.01) { throw "ui_m3_narrow_fold_and_esc baseline block $($b.key) axis ${i} mismatch: $($b.rect[$i]) -> $($r2[$i])" }
             }
           }
+
+          function Get-Ink($Tree, [int]$Idx) {
+            $el = $Tree.elements | Where-Object { $_.key -eq "reader:block:$Idx" } | Select-Object -First 1
+            if ($null -eq $el) { throw "missing reader:block:$Idx" }
+            return [double]$el.opacity
+          }
+          function Assert-Clean($Tree, [string]$Name, [double]$Width) {
+            if (@($Tree.warnings).Count -gt 0) { throw "$Name must have zero warnings" }
+            if (@($Tree.elements | Where-Object { $_.textCut -eq $true }).Count -gt 0) { throw "$Name must have zero textCut" }
+            if (@($Tree.elements | Where-Object { $_.rect[0] -lt -0.05 -or ($_.rect[0] + $_.rect[2]) -gt ($Width + 0.05) }).Count -gt 0) { throw "$Name has horizontal overflow" }
+          }
+          function Assert-No-Shift($Before, $After, [string]$Name) {
+            $blocks = @($Before.elements | Where-Object { $_.key -match '^reader:block:\d+$' })
+            if ($blocks.Count -lt 20) { throw "$Name baseline has too few blocks" }
+            foreach ($b in $blocks) {
+              $r = Find-Rect $After $b.key
+              for ($i = 0; $i -lt 4; $i++) {
+                if ([Math]::Abs($b.rect[$i] - $r[$i]) -gt 0.01) { throw "$Name shifted $($b.key) on axis ${i}: $($b.rect[$i]) -> $($r[$i])" }
+              }
+            }
+          }
+          # Sample paper: headings, quote, code, lead paragraphs, and cue blocks keep full ink; the rest dim.
+          $m4high = @(0, 1, 2, 3, 4, 5, 7, 8, 13, 14, 16, 17, 19)
+          $m4dim = @(6, 10, 11, 12, 15)
+          function Assert-Skim-Ink($Tree, [string]$Name, [int]$Restored) {
+            foreach ($k in $m4high) { if ([Math]::Abs((Get-Ink $Tree $k) - 1.0) -gt 0.001) { throw "$Name block $k must keep 100% ink, got $(Get-Ink $Tree $k)" } }
+            foreach ($k in $m4dim) {
+              $ink = Get-Ink $Tree $k
+              if ($k -eq $Restored) {
+                if ([Math]::Abs($ink - 1.0) -gt 0.001) { throw "$Name hovered block $k must restore to 100% ink, got $ink" }
+              } elseif ($ink -lt 0.45 -or $ink -gt 0.50) { throw "$Name block $k must rest at the ~45% ink floor, got $ink" }
+            }
+          }
+          function Assert-Full-Ink($Tree, [string]$Name) {
+            foreach ($k in ($m4high + $m4dim)) { if ([Math]::Abs((Get-Ink $Tree $k) - 1.0) -gt 0.001) { throw "$Name block $k must be at 100% ink" } }
+          }
+
+          $m4b = Read-Tree "verification/out/ui_m4_skim_baseline.tree.json"
+          $m4s = Read-Tree "verification/out/ui_m4_skim_active.tree.json"
+          Assert-Full-Ink $m4b "ui_m4_skim_baseline"
+          if (Has-Key-Prefix $wide "reader:wear:") { throw "launch must show no wear marks or patina" }
+          Assert-Full-Ink $wide "launch"
+          Assert-Clean $m4s "ui_m4_skim_active" 1280.0
+          Assert-Skim-Ink $m4s "ui_m4_skim_active" -1
+          Assert-No-Shift $m4b $m4s "ui_m4_skim_active"
+          $null = Find-Rect $m4s "reader:topbar:skim"
+
+          $m4hb = Read-Tree "verification/out/ui_m4_skim_hover_baseline.tree.json"
+          $m4h = Read-Tree "verification/out/ui_m4_skim_hover_restore.tree.json"
+          Assert-Clean $m4h "ui_m4_skim_hover_restore" 1280.0
+          Assert-Skim-Ink $m4h "ui_m4_skim_hover_restore" 15
+          Assert-No-Shift $m4hb $m4h "ui_m4_skim_hover_restore"
+
+          $m4w = Read-Tree "verification/out/ui_m4_wear_marks.tree.json"
+          Assert-Clean $m4w "ui_m4_wear_marks" 1280.0
+          Assert-Full-Ink $m4w "ui_m4_wear_marks"
+          Assert-No-Shift $m4b $m4w "ui_m4_wear_marks"
+          $m4marks = @($m4w.elements | Where-Object { $_.key -and $_.key.StartsWith("reader:wear:rail-mark:") })
+          $m4hairs = @($m4w.elements | Where-Object { $_.key -and $_.key.StartsWith("reader:wear:margin-patina:") })
+          if ($m4marks.Count -lt 3 -or $m4hairs.Count -lt 3) { throw "ui_m4_wear_marks expected marks and patina, got $($m4marks.Count) and $($m4hairs.Count)" }
+          Assert-Mark-Bounds $m4w "reader:scrollbar" @($m4marks | ForEach-Object { $_.key })
+          $m4keys = @($m4w.elements | ForEach-Object { $_.key })
+          if ([Array]::IndexOf($m4keys, $m4marks[-1].key) -gt [Array]::IndexOf($m4keys, "reader:scroll-thumb")) { throw "ui_m4_wear_marks rail marks must paint behind the thumb" }
+          $m4col = Find-Rect $m4w "reader:column"
+          $m4toggles = @($m4w.elements | Where-Object { $_.key -and $_.key.StartsWith("reader:fold:toggle:") })
+          foreach ($h in $m4hairs) {
+            $block = Find-Rect $m4w ($h.key -replace 'wear:margin-patina', 'block')
+            if ([Math]::Abs($h.rect[2] - 2.0) -gt 0.01) { throw "$($h.key) must be 2px wide" }
+            if (($m4col[0] - ($h.rect[0] + $h.rect[2])) -lt 27.99) { throw "$($h.key) must clear the prose axis by 28px" }
+            if ([Math]::Abs($h.rect[1] - $block[1]) -gt 0.05 -or [Math]::Abs($h.rect[3] - $block[3]) -gt 0.05) { throw "$($h.key) must span its block" }
+            if ($h.opacity -le 0 -or $h.opacity -gt 0.651) { throw "$($h.key) opacity out of range: $($h.opacity)" }
+            foreach ($t in $m4toggles) {
+              if ($h.rect[1] -lt ($t.rect[1] + $t.rect[3]) -and ($h.rect[1] + $h.rect[3]) -gt $t.rect[1] -and $h.rect[0] -lt ($t.rect[0] + $t.rect[2]) -and ($h.rect[0] + $h.rect[2]) -gt $t.rect[0]) { throw "$($h.key) collides with $($t.key)" }
+            }
+          }
+
+          $m4nb = Read-Tree "verification/out/ui_m4_narrow_baseline.tree.json"
+          $m4n = Read-Tree "verification/out/ui_m4_narrow_skim.tree.json"
+          $m4e = Read-Tree "verification/out/ui_m4_narrow_skim_and_esc.tree.json"
+          Assert-Clean $m4n "ui_m4_narrow_skim" 760.0
+          Assert-Skim-Ink $m4n "ui_m4_narrow_skim" -1
+          Assert-No-Shift $m4nb $m4n "ui_m4_narrow_skim"
+          if (Has-Key-Prefix $m4n "reader:wear:margin-patina:") { throw "ui_m4_narrow_skim must not mount patina" }
+          Assert-Clean $m4e "ui_m4_narrow_skim_and_esc" 760.0
+          Assert-Full-Ink $m4e "ui_m4_narrow_skim_and_esc"
+          Assert-No-Shift $m4nb $m4e "ui_m4_narrow_skim_and_esc"
 
       - name: Upload headless artifacts
         if: always()
