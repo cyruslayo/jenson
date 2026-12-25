@@ -158,7 +158,7 @@ jobs:
         with:
           shared-key: rune-headless-windows
           cache-on-failure: true
-      - name: Run Rune headless smoke, fold, gloss, pipeline, saliency, and ui-m1 through ui-m5 shell captures
+      - name: Run Rune headless smoke, fold, gloss, pipeline, saliency, and ui-m1 through ui-m6a shell captures
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path verification/out | Out-Null
@@ -221,6 +221,12 @@ jobs:
           cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --script verification/fixtures/ui_m5_baseline.script.json --snap verification/out/ui_m5_narrow_baseline.png --tree verification/out/ui_m5_narrow_baseline.tree.json --at 2.0 --size 760x800
           cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --script verification/fixtures/ui_m5_narrow_highlight.script.json --snap verification/out/ui_m5_narrow_highlight.png --tree verification/out/ui_m5_narrow_highlight.tree.json --at 2.0 --size 760x800
           cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- --script verification/fixtures/ui_m5_narrow_highlight_and_esc.script.json --snap verification/out/ui_m5_narrow_highlight_and_esc.png --tree verification/out/ui_m5_narrow_highlight_and_esc.tree.json --at 2.8 --size 760x800
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- assets/gfm_showcase.md --tree verification/out/ui_m6a_gfm_baseline.tree.json --at 0.2 --size 1280x800
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- assets/gfm_showcase.md --script verification/fixtures/ui_m6a_gfm_showcase.script.json --snap verification/out/ui_m6a_gfm_showcase.png --tree verification/out/ui_m6a_gfm_showcase.tree.json --at 0.8 --size 1280x800
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- assets/gfm_showcase.md --script verification/fixtures/ui_m6a_gfm_lists.script.json --snap verification/out/ui_m6a_gfm_lists.png --tree verification/out/ui_m6a_gfm_lists.tree.json --at 0.5 --size 1280x800
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- assets/gfm_showcase.md --script verification/fixtures/ui_m6a_gfm_narrow.script.json --snap verification/out/ui_m6a_gfm_narrow.png --tree verification/out/ui_m6a_gfm_narrow.tree.json --at 0.6 --size 760x800
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- assets/gfm_showcase.md --script verification/fixtures/ui_m6a_anchor_jump_unfold.script.json --tree verification/out/ui_m6a_anchor_folded.tree.json --at 1.3 --size 1280x800
+          cargo +1.99.1-x86_64-pc-windows-msvc run -p reader -- assets/gfm_showcase.md --script verification/fixtures/ui_m6a_anchor_jump_unfold.script.json --snap verification/out/ui_m6a_anchor_jump_unfold.png --tree verification/out/ui_m6a_anchor_jump_unfold.tree.json --at 2.8 --size 1280x800
 
           $expected = @(
             "m0_smoke.png", "m0_smoke.json", "scene_fold.png", "scene_fold.json",
@@ -273,7 +279,17 @@ jobs:
             "ui_m5_focus.png", "ui_m5_focus.tree.json",
             "ui_m5_narrow_baseline.png", "ui_m5_narrow_baseline.tree.json",
             "ui_m5_narrow_highlight.png", "ui_m5_narrow_highlight.tree.json",
-            "ui_m5_narrow_highlight_and_esc.png", "ui_m5_narrow_highlight_and_esc.tree.json"
+            "ui_m5_narrow_highlight_and_esc.png", "ui_m5_narrow_highlight_and_esc.tree.json",
+            "ui_m6a_gfm_baseline.tree.json",
+            "ui_m6a_gfm_showcase.png",
+            "ui_m6a_gfm_showcase.tree.json",
+            "ui_m6a_gfm_lists.png",
+            "ui_m6a_gfm_lists.tree.json",
+            "ui_m6a_gfm_narrow.png",
+            "ui_m6a_gfm_narrow.tree.json",
+            "ui_m6a_anchor_folded.tree.json",
+            "ui_m6a_anchor_jump_unfold.png",
+            "ui_m6a_anchor_jump_unfold.tree.json"
           )
           foreach ($f in $expected) {
             $p = "verification/out/$f"
@@ -983,6 +999,48 @@ jobs:
             $r = Find-Rect $m5e $b.key
             if ([Math]::Abs($r[1] - $b.rect[1] - $m5dy) -gt 0.01 -or [Math]::Abs($r[3] - $b.rect[3]) -gt 0.01) { throw "ui_m5_narrow_highlight_and_esc must restore $($b.key)" }
           }
+
+          function Assert-Constructs($Tree, [string]$Name, [double]$Width) {
+            Assert-Clean $Tree $Name $Width
+            $column = Find-Rect $Tree "reader:column"
+            foreach ($e in @($Tree.elements | Where-Object { $_.key -match '^reader:(block|table|row|cell|hr|task):' })) {
+              if ($e.rect[0] -lt ($column[0] - 34.0)) { throw "$Name $($e.key) reaches the wear hairline" }
+              if (($e.rect[0] + $e.rect[2]) -gt ($column[0] + $column[2] + 0.5)) { throw "$Name $($e.key) leaves the measure" }
+            }
+            for ($c = 0; $c -lt 4; $c++) {
+              $head = Find-Rect $Tree "reader:cell:3:0:$c"
+              for ($r = 1; $r -le 4; $r++) {
+                $cell = Find-Rect $Tree "reader:cell:3:${r}:$c"
+                if ([Math]::Abs($cell[0] - $head[0]) -gt 0.05 -or [Math]::Abs($cell[2] - $head[2]) -gt 0.05) { throw "$Name column $c is not aligned in row $r" }
+              }
+            }
+          }
+          $m6b = Read-Tree "verification/out/ui_m6a_gfm_baseline.tree.json"
+          Assert-Constructs $m6b "ui_m6a_gfm_baseline" 1280.0
+          foreach ($k in @("reader:table:3", "reader:hr:31", "reader:task:20", "reader:task:21", "reader:task:22")) { $null = Find-Rect $m6b $k }
+          if (Has-Key $m6b "reader:link:preview") { throw "ui_m6a_gfm_baseline must show no link preview at rest" }
+          $m6s = Read-Tree "verification/out/ui_m6a_gfm_showcase.tree.json"
+          Assert-Constructs $m6s "ui_m6a_gfm_showcase" 1280.0
+          Assert-No-Shift $m6b $m6s "ui_m6a_gfm_showcase"
+          $m6p = Find-Rect $m6s "reader:link:preview"
+          if ($m6p[0] -lt 640 -or ($m6p[0] + $m6p[2]) -gt 1268 -or $m6p[1] -lt 700 -or ($m6p[1] + $m6p[3]) -gt 800) { throw "ui_m6a_gfm_showcase preview must sit in the bottom-right corner, got $m6p" }
+          $m6l = Read-Tree "verification/out/ui_m6a_gfm_lists.tree.json"
+          Assert-Constructs $m6l "ui_m6a_gfm_lists" 1280.0
+          if ((Find-Rect $m6l "reader:text:16")[0] -le (Find-Rect $m6l "reader:text:14")[0]) { throw "ui_m6a_gfm_lists nested items must be indented" }
+
+          $m6n = Read-Tree "verification/out/ui_m6a_gfm_narrow.tree.json"
+          Assert-Constructs $m6n "ui_m6a_gfm_narrow" 760.0
+          $m6t = Find-Rect $m6n "reader:table:3"
+          $m6c = Find-Rect $m6n "reader:gloss:interline:2"
+          if ($m6c[1] -lt ($m6t[1] + $m6t[3] - 0.5) -or ($m6c[1] + $m6c[3]) -gt ((Find-Rect $m6n "reader:block:4")[1] + 0.5)) { throw "ui_m6a_gfm_narrow gloss must open between the table and the next block" }
+
+          $m6f = Read-Tree "verification/out/ui_m6a_anchor_folded.tree.json"
+          if ((Has-Key $m6f "reader:block:13") -or -not (Has-Key-Prefix $m6f "reader:fold:spine:")) { throw "ui_m6a_anchor_folded must fold the target section" }
+          $m6a = Read-Tree "verification/out/ui_m6a_anchor_jump_unfold.tree.json"
+          Assert-Constructs $m6a "ui_m6a_anchor_jump_unfold" 1280.0
+          if (Has-Key-Prefix $m6a "reader:fold:spine:") { throw "ui_m6a_anchor_jump_unfold must unfold the target section" }
+          $m6h = Find-Rect $m6a "reader:block:13"
+          if ([Math]::Abs($m6h[1] - 68.0) -gt 1.5) { throw "ui_m6a_anchor_jump_unfold must bring the heading under the top bar, got $m6h" }
 
       - name: Upload headless artifacts
         if: always()

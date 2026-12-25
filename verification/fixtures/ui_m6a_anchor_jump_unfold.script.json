@@ -1,0 +1,7 @@
+[
+  {"t":0.05,"type":"wheel","x":640,"y":420,"dx":0,"dy":-800},
+  {"t":0.25,"type":"move","key":"reader:block:13"},
+  {"t":0.40,"type":"click","key":"reader:fold:toggle:13"},
+  {"t":1.00,"type":"wheel","x":640,"y":420,"dx":0,"dy":2000},
+  {"t":1.40,"type":"click","key":"reader:link:1:1"}
+]
