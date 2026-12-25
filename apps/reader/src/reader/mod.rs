@@ -6973,6 +6973,46 @@ mod tests {
     }
 
     #[test]
+    fn ui_m6b_a_file_opened_from_the_search_field_gives_the_keys_back() {
+        let other = TempPaper::new("typing", "# Another paper\n\nIts only paragraph.\n");
+        for dropped in [true, false] {
+            let mut rt = render_reader(ReaderShell::bundled(), (1280.0, 800.0));
+            settle(&mut rt, 4);
+            letter(&mut rt, "/");
+            type_text(&mut rt, "the");
+            if dropped {
+                rt.drop_files(vec![other.0.clone()], Some((400.0, 400.0)));
+            } else {
+                chord(&mut rt, 'o');
+                rt.resolve_file_dialog(Some(other.0.clone())).unwrap();
+            }
+            settle(&mut rt, 4);
+            assert_eq!(rt.state.reader.generation, 1);
+            letter(&mut rt, "s");
+            assert!(rt.state.reader.wear.skim, "dropped: {dropped}");
+        }
+    }
+
+    #[test]
+    fn ui_m6b_every_kind_of_block_shows_its_match() {
+        let source = "# Title\n\n## alphaword\n\n- betaword\n- [ ] gammaword\n\n> deltaword\n\n```\nepsilonword\n```\n\n| a |\n|---|\n| zetaword |\n\n1. etaword\n\n**thetaword** and [iotaword](#title)\n";
+        let mut rt = render_reader(ReaderShell::from_source(source, "x.md"), (1280.0, 800.0));
+        settle(&mut rt, 4);
+        letter(&mut rt, "/");
+        type_text(&mut rt, "word");
+        let total = rt.state.reader.search.as_ref().unwrap().matches.len();
+        assert_eq!(total, 9);
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..total {
+            assert_match_in_view(&rt);
+            let at = rect(&rt, search::ACTIVE_KEY);
+            seen.insert((at[1] as i32, at[0] as i32));
+            enter(&mut rt, false);
+        }
+        assert_eq!(seen.len(), total, "each match is painted in its own place");
+    }
+
+    #[test]
     fn ui_m6b_highlights_are_only_given_up_on_purpose() {
         let other = TempPaper::new("confirm", "# Another paper\n\nIts only paragraph.\n");
         let (_paper, mut rt) = used_paper("marked");
