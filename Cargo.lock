@@ -419,6 +419,7 @@ dependencies = [
  "rune-codecs",
  "rune-core",
  "rune-cpu-boot",
+ "rune-dbus",
  "rune-devtools",
  "rune-edit",
  "rune-el",
@@ -503,6 +504,15 @@ dependencies = [
  "rune-image",
  "rune-paint",
  "rune-text",
+]
+
+[[package]]
+name = "rune-dbus"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=c0dd5bae36d5f76eb437ba91a6dd8d1763adcf47#c0dd5bae36d5f76eb437ba91a6dd8d1763adcf47"
+dependencies = [
+ "libc",
+ "rune-core",
 ]
 
 [[package]]
@@ -612,6 +622,7 @@ dependencies = [
  "rune-codecs",
  "rune-core",
  "rune-cpu-boot",
+ "rune-dbus",
  "rune-el",
  "rune-gpu",
  "rune-image",
@@ -856,6 +867,7 @@ dependencies = [
  "libc",
  "raw-window-handle",
  "rune-core",
+ "rune-dbus",
  "rune-el",
  "rune-gpu",
  "rune-host",
