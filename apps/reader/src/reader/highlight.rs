@@ -14,7 +14,7 @@ use span_anchor::{
 };
 
 use super::markdown::{Block, BlockKind};
-use super::{Cue, ReaderShell, mix_sig};
+use super::{Cue, ReaderShell, mix_sig, search};
 
 /// Longest quote stored whole. The crate's 256-byte default shortens longer highlights when they
 /// resolve, so this only has to exceed any real paragraph.
@@ -474,7 +474,7 @@ pub fn decorate_text(
             el = el.text_decoration(approximate_underline(range));
         }
     }
-    el
+    search::wash_text(shell, idx, el, 0..block.text.len(), offset, line_pad)
 }
 
 /// Dotted, thicker, and darker than the solid hairline under resting glossary terms.

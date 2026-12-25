@@ -131,6 +131,7 @@ impl ReaderShell {
         let mut highlights = std::mem::take(&mut next.highlights);
         highlights.resolve_all(&next.block_texts());
         next.highlights = highlights;
+        next.search = self.search.take().map(|search| search.moved_to(&next.blocks));
         next.carry_wear_from(self, &same_text);
         next.pending_reload = Some(PendingReload {
             folds,

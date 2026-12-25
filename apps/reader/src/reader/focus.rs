@@ -217,6 +217,10 @@ impl ReaderShell {
         if !self.highlights.has_live() {
             self.leave_focus(tx);
         }
+        if self.highlights.items.is_empty() {
+            // Nothing left to ask about.
+            self.pending_open = None;
+        }
     }
 
     /// Unfolding one spine by hand: sections inside it must not fold again when Focus ends.

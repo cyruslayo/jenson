@@ -6,13 +6,13 @@ use std::ops::Range;
 use rune::{Color, El, Span, col, rich, row};
 use rune_markdown::Alignment;
 
-use super::highlight::selection_wash;
+use super::highlight::{selection_wash, serif_line_pad};
 use super::markdown::{Block, TABLE_TEXT_SIZE, Table};
 use super::metrics::{
     FontMetrics, source_code_regular, source_serif_italic, source_serif_regular,
     source_serif_semibold,
 };
-use super::{CueTextStyle, ReaderShell, attach_cues, ink, links, serif_font};
+use super::{CueTextStyle, ReaderShell, attach_cues, ink, links, search, serif_font};
 
 pub const TABLE_LINE_H: f32 = 24.0;
 const COLUMN_GAP: f32 = 28.0;
@@ -186,6 +186,7 @@ fn render_cell(
         Alignment::Right => el.align(rune::Align::End),
         Alignment::Left | Alignment::None => el,
     };
+    let el = search::wash_text(shell, idx, el, cell.clone(), 0, serif_line_pad(font));
     let el = links::attach_block_links(idx, block, cell.clone(), 0, el);
     let style = CueTextStyle {
         font,

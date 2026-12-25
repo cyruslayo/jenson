@@ -14,9 +14,11 @@ pub mod highlight;
 pub mod links;
 pub mod markdown;
 pub mod metrics;
+pub mod open;
 #[cfg(test)]
 mod parity;
 pub mod reload;
+pub mod search;
 pub mod table;
 pub mod wear;
 
@@ -47,7 +49,9 @@ use focus::FocusState;
 use gloss::{Cue, CueKind, GlossDef, GlossDocument};
 use highlight::{HighlightSet, Match, SelectionAction};
 use markdown::{Block, BlockKind, parse_markdown};
+use open::PendingOpen;
 use reload::{PendingReload, Status};
+use search::Search;
 use wear::WearUi;
 
 /// Bundled default document. Kept at the repository root so it is shared with tooling and docs.
@@ -796,6 +800,12 @@ pub struct ReaderShell {
     pub link_preview: Option<String>,
     /// Block a followed anchor glides to, once the page has been drawn unfolded.
     pub pending_jump: Option<links::Jump>,
+    /// The search slip and its matches, while it is open.
+    pub search: Option<Search>,
+    /// File the reader is asked about, because opening it would discard highlights.
+    pub pending_open: Option<PendingOpen>,
+    /// Anchor to go to once a newly opened file has been measured.
+    pub pending_anchor: Option<String>,
     /// Instrumentation for the Layer 1 performance regression tests.
     pub perf: GlossPerf,
 }
@@ -956,6 +966,9 @@ impl ReaderShell {
             status: None,
             link_preview: None,
             pending_jump: None,
+            search: None,
+            pending_open: None,
+            pending_anchor: None,
             perf: GlossPerf::default(),
         }
     }
@@ -1044,6 +1057,9 @@ impl ReaderShell {
             status: None,
             link_preview: None,
             pending_jump: None,
+            search: None,
+            pending_open: None,
+            pending_anchor: None,
             perf: GlossPerf::default(),
         }
     }
@@ -1062,10 +1078,12 @@ impl ReaderShell {
     }
 
     pub fn from_path(path: &Path) -> Self {
+        // A file dialog may change the working directory; `R` and relative links must not notice.
+        let full = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
         let display = path.display().to_string();
         match std::fs::read_to_string(path) {
             Ok(source) => Self {
-                source_path: Some(path.to_path_buf()),
+                source_path: Some(full),
                 ..Self::from_source(&source, &display)
             },
             Err(err) => Self::from_io_error(display, &err),
@@ -1720,10 +1738,12 @@ pub fn poll(s: &mut ReaderState, t_sec: f64, tx: &mut Tx) -> bool {
         if let Some(pending) = s.reader.pending_reload.take() {
             s.reader.finish_reload(pending, tx);
         }
+        s.reader.finish_open(tx);
         s.reader.publish_wear_geometry();
         changed = true;
     }
     s.reader.finish_jump(tx);
+    changed |= s.reader.refresh_search();
     changed |= s.reader.poll_status(t_sec, tx);
     let view_width = s.reader.view_width.get();
     if view_width.is_finite()
@@ -1827,11 +1847,48 @@ pub fn poll(s: &mut ReaderState, t_sec: f64, tx: &mut Tx) -> bool {
     changed
 }
 
+/// Ctrl (or Command) with a letter. AltGr arrives as Ctrl+Alt and types instead.
+fn is_command(ev: &KeyEvent, letter: char) -> bool {
+    matches!(ev.key, Key::Command(c) if c.eq_ignore_ascii_case(&letter))
+        && (ev.mods.ctrl || ev.mods.cmd)
+        && !ev.mods.alt
+}
+
 pub fn on_key(s: &mut ReaderState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if is_command(ev, 'o') {
+        s.reader.show_open_dialog(tx);
+        return true;
+    }
+    if is_command(ev, 'f') {
+        return s.reader.open_search(tx);
+    }
+    // Everything else belongs to the field being typed in.
+    if tx.text_focused() {
+        return false;
+    }
+    if matches!(ev.key, Key::Enter) {
+        if s.reader.pending_open.is_some() {
+            s.reader.confirm_open(tx);
+            return true;
+        }
+        if s.reader.search.is_some() {
+            s.reader.step_search(!ev.mods.shift, tx);
+            return true;
+        }
+        return false;
+    }
     if matches!(ev.key, Key::Escape) {
-        // Layered Esc unwind: a text selection clears first, then open glosses close (the folded
+        // An unanswered question about another file comes before the page itself.
+        if s.reader.cancel_open(tx) {
+            return true;
+        }
+        // Layered Esc unwind: search closes first (the field handles its own Esc; this one is for
+        // when the reader has clicked back into the page), then a text selection clears, then open glosses close (the folded
         // reading workspace is preserved), then Focus ends and gives manual folds back, then
         // every folded section unfolds; last, it leaves Skim Mode. Highlights are never touched.
+        if s.reader.close_search(tx) {
+            return true;
+        }
         if s.reader.clear_selection(tx) {
             return true;
         }
@@ -1866,6 +1923,7 @@ pub fn on_key(s: &mut ReaderState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             "h" => return s.reader.toggle_highlight(tx),
             "f" => return s.reader.toggle_focus(tx),
             "r" => return s.reader.reload(tx),
+            "/" => return s.reader.open_search(tx),
             _ => {}
         }
     }
@@ -1990,15 +2048,14 @@ fn document_cue_el(
         cue_el
     };
     // The block's `TextHighlight` stops at this slot, so carry its wash across.
-    let Some(state) = highlight::cue_state(shell, block_idx, cue) else {
-        return cue_el;
+    let cue_el = match highlight::cue_state(shell, block_idx, cue) {
+        None => cue_el,
+        Some(Match::Approximate) => {
+            highlight::wash_cue(cue_el).text_decoration(highlight::approximate_underline(0..len))
+        }
+        Some(_) => highlight::wash_cue(cue_el),
     };
-    let cue_el = highlight::wash_cue(cue_el);
-    if state == Match::Approximate {
-        cue_el.text_decoration(highlight::approximate_underline(0..len))
-    } else {
-        cue_el
-    }
+    search::wash_cue(shell, block_idx, cue, cue_el, highlight::serif_line_pad(font))
 }
 
 fn nested_cue_el(shell: &ReaderShell, parent_id: GlossId, cue: &Cue) -> El {
@@ -2972,6 +3029,16 @@ fn toolbar_position(first: [f32; 4], last: [f32; 4], width: f32, window: (f32, f
     (first[0].clamp(TOOLBAR_EDGE, max_x), y.clamp(min_y, max_y))
 }
 
+/// Soft warm shadow under everything that floats over the page.
+fn slip_shadow() -> rune::Shadow {
+    rune::Shadow {
+        y: 2.0,
+        blur: 8.0,
+        color: Color::srgb(0x221C16).alpha(0.10),
+        ..Default::default()
+    }
+}
+
 /// Firmer than `hairline()`: the toolbar covers prose, so its edge has to read against text.
 fn toolbar_border() -> Color {
     Color::srgb(0xCFC8BA)
@@ -2989,12 +3056,7 @@ fn render_selection_toolbar(action: SelectionAction, rects: &[[f32; 4]], window:
             .h(TOOLBAR_H)
             .fill(paper())
             .border(1.0, toolbar_border())
-            .box_shadow(rune::Shadow {
-                y: 2.0,
-                blur: 8.0,
-                color: Color::srgb(0x221C16).alpha(0.10),
-                ..Default::default()
-            })
+            .box_shadow(slip_shadow())
             .radius(4.0)
             .role("toolbar")
             .label("Selection")
@@ -3038,7 +3100,7 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
     let shell = &s.reader;
     shell.perf.view_calls.set(shell.perf.view_calls.get() + 1);
     if let Some(error) = &shell.error {
-        return error_view(error);
+        return open::accept_drops(error_view(error));
     }
 
     let (win_w, win_h) = cx.window_size();
@@ -3340,6 +3402,7 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
                             block_mb.to_bits(),
                             cue_sig,
                             shell.highlights.signature(idx),
+                            search::signature(shell, idx),
                             shell.generation,
                         ),
                         || {
@@ -3567,6 +3630,10 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
             });
         })
         .child(content_row);
+    let viewport = match &shell.search {
+        Some(_) => viewport.scroll_margin(search::REVEAL_MARGIN),
+        None => viewport,
+    };
 
     let thumb = thumb_geometry(shell.scroll_y, max_scroll, viewport_h, scroll_h);
     let mut rail = col()
@@ -3622,6 +3689,7 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
         })
         .child(col().w_full().h_full().child(topbar).child(viewport))
         .child(scrollbar);
+    let root = open::accept_drops(root);
     // Reading the boxes re-runs the view whenever they move, so only do it while they are used.
     let root = match shell
         .selection_toolbar
@@ -3633,6 +3701,11 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
     let root = match &shell.link_preview {
         Some(preview) => root.child(links::render_link_preview(preview, win_w)),
         None => root,
+    };
+    let root = match (&shell.pending_open, &shell.search) {
+        (Some(pending), _) => root.child(open::render_confirm(shell, pending, win_w, topbar_right)),
+        (None, Some(search)) => root.child(search::render_slip(search, win_w, topbar_right)),
+        (None, None) => root,
     };
     let elapsed_ns = view_started.elapsed().as_nanos() as u64;
     shell
@@ -6544,5 +6617,509 @@ mod tests {
             }
         }
         assert!(ReaderShell::from_source("---\n", "x.md").error.is_some(), "a rule alone is nothing to read");
+    }
+
+    fn chord(rt: &mut Runtime<ReaderState>, letter: char) {
+        rt.key(KeyEvent {
+            key: Key::Command(letter),
+            mods: rune::Mods { ctrl: true, cmd: true, ..rune::Mods::default() },
+        });
+        settle(rt, 3);
+    }
+
+    fn enter(rt: &mut Runtime<ReaderState>, shift: bool) {
+        rt.key(KeyEvent { key: Key::Enter, mods: rune::Mods { shift, ..rune::Mods::default() } });
+        settle(rt, 6);
+        // Until the glide has carried the match to rest.
+        let mut still = (None, 0);
+        for _ in 0..90 {
+            let at = element_rect(rt, search::ACTIVE_KEY);
+            still = if at == still.0 { (at, still.1 + 1) } else { (at, 0) };
+            if still.1 >= 4 {
+                break;
+            }
+            settle(rt, 1);
+        }
+    }
+
+    fn type_text(rt: &mut Runtime<ReaderState>, text: &str) {
+        for c in text.chars() {
+            letter(rt, &c.to_string());
+        }
+    }
+
+    fn count(rt: &Runtime<ReaderState>) -> String {
+        rt.state.reader.search.as_ref().expect("search is open").count_text()
+    }
+
+    fn query(rt: &Runtime<ReaderState>) -> String {
+        rt.state.reader.search.as_ref().expect("search is open").edit.text.clone()
+    }
+
+    fn fold(rt: &mut Runtime<ReaderState>, heading: usize) {
+        rt.update(|st, tx| st.reader.toggle_section_fold(heading, tx));
+        settle(rt, 24);
+    }
+
+    /// Asserts the active match is painted, below the top bar, and clear of the slip.
+    fn assert_match_in_view(rt: &Runtime<ReaderState>) {
+        let at = rect(rt, search::ACTIVE_KEY);
+        assert!(at[1] >= TOPBAR_H && at[1] + at[3] <= 800.0, "{at:?}");
+        let slip = rect(rt, "reader:search:bar");
+        let apart = at[0] + at[2] <= slip[0] || at[1] >= slip[1] + slip[3];
+        assert!(apart, "match {at:?} behind the slip {slip:?}");
+    }
+
+    #[test]
+    fn ui_m6b_typing_in_search_never_reaches_the_reader() {
+        for opener in ["/", "ctrl+f"] {
+            let mut rt = render_reader(ReaderShell::bundled(), (1280.0, 800.0));
+            settle(&mut rt, 4);
+            assert!(!has(&rt, "reader:search:") && !has(&rt, "reader:file:"), "quiet at launch");
+            mark(&mut rt, "It is to place information where it");
+            let scroll = rt.state.reader.scroll_y;
+            let before = block_rects(&rt);
+            if opener == "/" { letter(&mut rt, "/") } else { chord(&mut rt, 'f') }
+            assert_eq!(query(&rt), "", "the key that opens the slip is not typed into it");
+            type_text(&mut rt, "sfhr/jk S");
+            assert_eq!(query(&rt), "sfhr/jk S");
+            for k in [Key::Down, Key::Up, Key::PageDown, Key::PageUp, Key::Home, Key::End] {
+                key(&mut rt, k);
+            }
+            let shell = &rt.state.reader;
+            assert!(!shell.wear.skim && shell.focus.is_none() && shell.status.is_none());
+            assert_eq!(shell.highlights.items.len(), 1);
+            assert_eq!(shell.scroll_y, scroll, "nothing scrolls the page");
+            assert_same_block_rects(&before, &block_rects(&rt));
+            assert_eq!(count(&rt), "0 / 0");
+            key(&mut rt, Key::Escape);
+            settle(&mut rt, 3);
+            assert!(!has(&rt, "reader:search:"));
+            letter(&mut rt, "s");
+            assert!(rt.state.reader.wear.skim, "the page has its keys back");
+        }
+        // AltGr and other chords are not the shortcut.
+        let mut rt = render_reader(ReaderShell::bundled(), (1280.0, 800.0));
+        settle(&mut rt, 4);
+        rt.key(KeyEvent { key: Key::Command('f'), mods: rune::Mods { ctrl: true, cmd: true, alt: true, ..Default::default() } });
+        settle(&mut rt, 3);
+        assert!(rt.state.reader.search.is_none());
+    }
+
+    #[test]
+    fn ui_m6b_esc_closes_search_first() {
+        let mut rt = render_reader(ReaderShell::bundled(), (1280.0, 800.0));
+        settle(&mut rt, 4);
+        letter(&mut rt, "s");
+        fold(&mut rt, 7);
+        rt.click("reader:cue:1:1");
+        settle(&mut rt, 24);
+        select(&mut rt, "This essay is about what happens");
+        assert!(rt.state.reader.selection_toolbar.is_some());
+        for clicked_away in [false, true] {
+            chord(&mut rt, 'f');
+            type_text(&mut rt, "the");
+            assert!(rt.selected_text().is_some_and(|t| t.contains("This essay")), "the selection waits");
+            if clicked_away {
+                rt.update(|_, tx| tx.blur());
+                settle(&mut rt, 2);
+            }
+            key(&mut rt, Key::Escape);
+            settle(&mut rt, 3);
+            assert!(rt.state.reader.search.is_none());
+            assert!(rt.selected_text().is_some_and(|t| t.contains("This essay")), "only search closed");
+        }
+        key(&mut rt, Key::Escape);
+        settle(&mut rt, 3);
+        assert!(rt.state.reader.selection_toolbar.is_none() && rt.state.reader.has_glosses());
+        key(&mut rt, Key::Escape);
+        settle(&mut rt, 24);
+        assert!(!rt.state.reader.has_glosses() && rt.state.reader.has_active_folds());
+        key(&mut rt, Key::Escape);
+        settle(&mut rt, 24);
+        assert!(!rt.state.reader.has_active_folds() && rt.state.reader.wear.skim);
+        key(&mut rt, Key::Escape);
+        assert!(!rt.state.reader.wear.skim);
+    }
+
+    /// Its own test at each width, so that they run side by side.
+    fn assert_enter_unfolds_and_reveals(width: f32) {
+        let mut rt = render_reader(ReaderShell::bundled(), (width, 800.0));
+        settle(&mut rt, 4);
+        let target = block_with(&rt, "It is to place information where it");
+        fold(&mut rt, 3);
+        assert!(!has(&rt, &format!("reader:block:{target}")));
+        let scroll = rt.state.reader.scroll_y;
+        letter(&mut rt, "/");
+        type_text(&mut rt, "INFORMATION WHERE");
+        assert_eq!(count(&rt), "1 / 1");
+        assert_eq!(rt.state.reader.collapsed_ranges().len(), 1, "typing opens nothing");
+        assert_eq!(rt.state.reader.scroll_y, scroll);
+        enter(&mut rt, false);
+        assert!(rt.state.reader.collapsed_ranges().is_empty());
+        assert_eq!(count(&rt), "1 / 1");
+        assert_match_in_view(&rt);
+        assert_pipeline_matches_page(&rt);
+        // Every step lands in view, in both directions, and wraps around.
+        chord(&mut rt, 'f');
+        type_text(&mut rt, "reader");
+        let total = rt.state.reader.search.as_ref().unwrap().matches.len();
+        assert!(total > 10);
+        let start = rt.state.reader.search.as_ref().unwrap().active.unwrap();
+        for shift in [false, true] {
+            for _ in 0..total {
+                enter(&mut rt, shift);
+                assert_match_in_view(&rt);
+            }
+        }
+        let end = rt.state.reader.search.as_ref().unwrap().active.unwrap();
+        assert!(end == start || (end + 1) % total == start, "a full lap each way: {start} -> {end}");
+    }
+
+    #[test]
+    fn ui_m6b_enter_unfolds_and_reveals() {
+        assert_enter_unfolds_and_reveals(1280.0);
+    }
+
+    #[test]
+    fn ui_m6b_enter_unfolds_and_reveals_at_760() {
+        assert_enter_unfolds_and_reveals(760.0);
+    }
+
+    #[test]
+    fn ui_m6b_enter_unfolds_and_reveals_at_520() {
+        assert_enter_unfolds_and_reveals(520.0);
+    }
+
+    #[test]
+    fn ui_m6b_search_reaches_into_focus_cells_and_cues() {
+        let mut rt = open_showcase(760.0);
+        let table = block_with(&rt, "Leading");
+        letter(&mut rt, "/");
+        type_text(&mut rt, "leading");
+        let in_table = |rt: &Runtime<ReaderState>| {
+            rt.state.reader.search.as_ref().unwrap().active_match().unwrap().block == table
+        };
+        for _ in 0..rt.state.reader.search.as_ref().unwrap().matches.len() {
+            if in_table(&rt) {
+                break;
+            }
+            enter(&mut rt, false);
+        }
+        assert!(in_table(&rt));
+        enter(&mut rt, true);
+        enter(&mut rt, false);
+        assert!(in_table(&rt));
+        let (at, grid) = (rect(&rt, search::ACTIVE_KEY), rect(&rt, &format!("reader:table:{table}")));
+        assert!(at[0] >= grid[0] && at[1] >= grid[1] && at[1] + at[3] <= grid[1] + grid[3]);
+
+        // A match that is a cue is painted on the cue.
+        let mut rt = render_reader(ReaderShell::bundled(), (1280.0, 800.0));
+        settle(&mut rt, 4);
+        letter(&mut rt, "/");
+        type_text(&mut rt, "[2]");
+        let mut on_cues = 0;
+        for _ in 0..rt.state.reader.search.as_ref().unwrap().matches.len() {
+            enter(&mut rt, false);
+            assert_match_in_view(&rt);
+            let block = rt.state.reader.search.as_ref().unwrap().active_match().unwrap().block;
+            // The list of references names it in plain text.
+            if let Some(cue) = element_rect(&rt, &format!("reader:cue:{block}:2")) {
+                let at = rect(&rt, search::ACTIVE_KEY);
+                assert!((at[0] - cue[0]).abs() < 3.0 && (at[1] - cue[1]).abs() < 4.0, "{at:?} on {cue:?}");
+                on_cues += 1;
+            }
+        }
+        assert!(on_cues >= 2, "{on_cues}");
+
+        // Focus folds everything else away; stepping opens only what hides the match.
+        let mut rt = render_reader(ReaderShell::bundled(), (1280.0, 800.0));
+        settle(&mut rt, 4);
+        mark(&mut rt, "It is to place information where it");
+        letter(&mut rt, "f");
+        settle(&mut rt, 4);
+        let folds = rt.state.reader.collapsed_ranges().len();
+        letter(&mut rt, "/");
+        type_text(&mut rt, "stable anchors");
+        enter(&mut rt, false);
+        assert_eq!(rt.state.reader.collapsed_ranges().len(), folds - 1);
+        assert_match_in_view(&rt);
+        assert_pipeline_matches_page(&rt);
+    }
+
+    #[test]
+    fn ui_m6b_search_rebuilds_only_matching_blocks() {
+        for copies in [1, 4] {
+            let text = format!("{SAMPLE_PAPER}\n\n").repeat(copies);
+            let mut rt = render_reader(ReaderShell::from_source(&text, "x.md"), (1280.0, 800.0));
+            settle(&mut rt, 4);
+            rt.check_live_only(false);
+            let blocks = rt.state.reader.blocks.len();
+            let signatures = |rt: &Runtime<ReaderState>| -> Vec<u64> {
+                (0..blocks).map(|idx| search::signature(&rt.state.reader, idx)).collect()
+            };
+            let perf = |rt: &Runtime<ReaderState>| {
+                let p = &rt.state.reader.perf;
+                (p.view_calls.get(), p.block_builds.get(), p.measure_commits.get(), p.block_layout_cb.get())
+            };
+            let before = block_rects(&rt);
+            rt.state.reader.perf.reset();
+            letter(&mut rt, "/");
+            println!("M6BPERF {blocks} blocks, open (views, builds, measures, layouts): {:?}", perf(&rt));
+            assert_eq!((perf(&rt).1, perf(&rt).2, perf(&rt).3), (0, 0, 0), "opening rebuilds nothing");
+            for c in "threshold".chars() {
+                let was = signatures(&rt);
+                rt.state.reader.perf.reset();
+                letter(&mut rt, &c.to_string());
+                let changed = was.iter().zip(signatures(&rt)).filter(|(a, b)| **a != *b).count() as u32;
+                println!("type {c:?} ({}): {:?}, {changed} blocks changed", count(&rt), perf(&rt));
+                assert_eq!(perf(&rt).1, changed, "exactly the changed blocks rebuild");
+                assert_eq!((perf(&rt).2, perf(&rt).3), (0, 0), "no block is measured again");
+                assert!(perf(&rt).0 <= 4, "{:?}", perf(&rt));
+            }
+            assert!(has(&rt, search::ACTIVE_KEY) || rt.state.reader.search.as_ref().unwrap().active.is_some());
+            for _ in 0..2 {
+                rt.state.reader.perf.reset();
+                enter(&mut rt, false);
+                println!("step: {:?}", perf(&rt));
+                assert!(perf(&rt).1 <= 2 && perf(&rt).2 == 0, "a step rebuilds the match it leaves and the one it reaches");
+            }
+            settle(&mut rt, 4);
+            rt.state.reader.perf.reset();
+            settle(&mut rt, 60);
+            assert_eq!((perf(&rt).1, perf(&rt).2), (0, 0), "idle");
+            let matching = signatures(&rt).iter().filter(|s| **s != 0).count() as u32;
+            key(&mut rt, Key::Escape);
+            settle(&mut rt, 3);
+            assert_eq!(perf(&rt).1, matching, "closing clears only the blocks that had matches");
+            key(&mut rt, Key::Home);
+            assert_same_block_rects(&before, &block_rects(&rt));
+        }
+    }
+
+    #[test]
+    fn ui_m6b_reload_keeps_the_search() {
+        let paper = TempPaper::new("find", "one two\n\ntwo\n");
+        let mut rt = paper.open(1280.0);
+        letter(&mut rt, "/");
+        type_text(&mut rt, "two");
+        assert_eq!(count(&rt), "1 / 2");
+        paper.write("two\n\none two\n\ntwo\n");
+        rt.update(|st, tx| {
+            st.reader.reload(tx);
+        });
+        settle(&mut rt, 4);
+        assert_eq!(count(&rt), "1 / 3");
+    }
+
+    /// The new page as if it had been the first one opened.
+    fn assert_fresh(rt: &Runtime<ReaderState>, generation: u64) {
+        let shell = &rt.state.reader;
+        assert_eq!(shell.generation, generation);
+        assert!(shell.highlights.items.is_empty() && shell.focus.is_none() && shell.search.is_none());
+        assert!(!shell.has_active_folds() && !shell.has_glosses() && !shell.wear.skim);
+        assert!(shell.pipeline.wear_state().styles().iter().all(|s| s.read_wear_bps.0 < 1_000));
+        assert_eq!(rt.selected_text(), None);
+        assert!(!has(rt, "reader:file:") && !has(rt, "reader:highlight:") && !has(rt, "reader:wear:"));
+        assert_pipeline_matches_page(rt);
+    }
+
+    /// A page with one of everything that must not survive a change of document.
+    fn used_paper(name: &str) -> (TempPaper, Runtime<ReaderState>) {
+        let paper = TempPaper::new(name, SAMPLE_PAPER);
+        let mut rt = paper.open(1280.0);
+        letter(&mut rt, "s");
+        rt.click("reader:cue:1:1");
+        settle(&mut rt, 24);
+        fold(&mut rt, 13);
+        bring_up(&mut rt, 9);
+        read_actively(&mut rt, 16);
+        assert!(rt.state.reader.scroll_y > 0.0);
+        (paper, rt)
+    }
+
+    #[test]
+    fn ui_m6b_dialog_and_drop_open_a_fresh_page() {
+        let other = TempPaper::new("other", "# Another paper\n\nIts only paragraph.\n");
+        let (paper, mut rt) = used_paper("used");
+        letter(&mut rt, "/");
+        chord(&mut rt, 'o');
+        let (_, options) = rt.file_dialog().expect("Ctrl+O works while typing");
+        assert_eq!(options.directory.as_deref(), paper.0.parent());
+        assert_eq!(options.filters[0].1, open::MARKDOWN_EXTENSIONS);
+        rt.resolve_file_dialog(None).unwrap();
+        settle(&mut rt, 3);
+        assert_eq!(rt.state.reader.generation, 0, "cancelling changes nothing");
+        key(&mut rt, Key::Escape);
+        chord(&mut rt, 'o');
+        rt.resolve_file_dialog(Some(other.0.clone())).unwrap();
+        settle(&mut rt, 4);
+        assert_fresh(&rt, 1);
+        assert_eq!(rt.state.reader.blocks.len(), 2);
+        assert_eq!(rt.state.reader.scroll_y, 0.0);
+        assert!(!has(&rt, "reader:block:2"), "nothing of the old page is left");
+        assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("Its only paragraph.")));
+
+        // Back to a long paper, from the middle of a long one: it starts at its top.
+        let (_paper, mut rt) = used_paper("used2");
+        rt.drop_files(vec![paper.0.clone()], Some((400.0, 400.0)));
+        settle(&mut rt, 4);
+        assert_fresh(&rt, 1);
+        assert_eq!((rt.state.reader.scroll_y, topbar_label(&rt, "reader:progress").as_deref()), (0.0, Some("0%")));
+        assert!(!has(&rt, "reader:header:title"), "the running title waits for the opening heading");
+        let fresh = paper.open(1280.0);
+        assert_same_block_rects(&block_rects(&fresh), &block_rects(&rt));
+        assert!((fresh.state.reader.h1_bottom_doc - rt.state.reader.h1_bottom_doc).abs() < 0.5);
+    }
+
+    #[test]
+    fn ui_m6b_highlights_are_only_given_up_on_purpose() {
+        let other = TempPaper::new("confirm", "# Another paper\n\nIts only paragraph.\n");
+        let (_paper, mut rt) = used_paper("marked");
+        // Skim's toggle has keyboard focus: Enter must still answer the question.
+        rt.click("reader:topbar:skim");
+        mark(&mut rt, "It is to place information where it");
+        rt.click("reader:topbar:skim");
+        letter(&mut rt, "/");
+        let before = (rt.state.reader.scroll_y, block_rects(&rt));
+        let ask = |rt: &mut Runtime<ReaderState>| {
+            rt.drop_files(vec![other.0.clone()], Some((400.0, 400.0)));
+            settle(rt, 3);
+            let name = other.0.file_name().unwrap().to_string_lossy().into_owned();
+            let label = topbar_label(rt, "reader:file:confirm").expect("asks first");
+            assert!(label.starts_with("Discard 1 highlight and open jenson-"), "{label}");
+            assert!(label.ends_with(".md?") && name.ends_with(".md"));
+            assert!(!has(rt, "reader:search:"), "one slip at a time");
+        };
+        for by_key in [true, false] {
+            ask(&mut rt);
+            if by_key { key(&mut rt, Key::Escape) } else { rt.click("reader:file:cancel") }
+            settle(&mut rt, 3);
+            assert!(!has(&rt, "reader:file:"));
+            assert_eq!(rt.state.reader.generation, 0);
+            assert_eq!(highlighted(&rt), ["It is to place information where it"]);
+            assert_eq!(rt.state.reader.scroll_y, before.0);
+            assert_same_block_rects(&before.1, &block_rects(&rt));
+        }
+        ask(&mut rt);
+        key(&mut rt, Key::Enter);
+        settle(&mut rt, 3);
+        assert_fresh(&rt, 1);
+        assert_eq!(rt.state.reader.title, "Another paper");
+
+        let (_paper, mut rt) = used_paper("marked2");
+        mark(&mut rt, "It is to place information where it");
+        ask(&mut rt);
+        rt.click("reader:file:open");
+        settle(&mut rt, 4);
+        assert_fresh(&rt, 1);
+
+        // Narrow windows keep the whole question on screen, and a file that has gone costs nothing.
+        for width in [760.0, 520.0] {
+            let paper = TempPaper::new(&format!("narrow{width}"), SAMPLE_PAPER);
+            let gone = TempPaper::new(&format!("a-rather-long-file-name-that-will-not-fit-{width}"), "# Gone\n");
+            let mut rt = paper.open(width);
+            mark(&mut rt, "It is to place information where it");
+            rt.drop_files(vec![gone.0.clone()], Some((300.0, 400.0)));
+            settle(&mut rt, 3);
+            let slip = rect(&rt, "reader:file:confirm");
+            assert!(slip[0] >= 0.0 && slip[0] + slip[2] <= width - SCROLLBAR_W, "{slip:?}");
+            let last = rect(&rt, "reader:file:cancel");
+            assert!(last[0] + last[2] <= slip[0] + slip[2], "{last:?} in {slip:?}");
+            assert!(!rt.elements().iter().any(|e| e.text_cut));
+            std::fs::remove_file(&gone.0).unwrap();
+            key(&mut rt, Key::Enter);
+            settle(&mut rt, 3);
+            assert_eq!(highlighted(&rt).len(), 1);
+            assert!(status(&rt).unwrap().starts_with("Couldn't find"), "{:?}", status(&rt));
+        }
+    }
+
+    #[test]
+    fn ui_m6b_relative_links_open_at_their_anchor() {
+        let filler = "A paragraph that only takes up room on the page.\n\n".repeat(30);
+        let far = TempPaper::new("far", &format!("# Far\n\n{filler}## The Place\n\n{filler}"));
+        let far_name = far.0.file_name().unwrap().to_string_lossy().into_owned();
+        let empty = TempPaper::new("empty", "\n");
+        let empty_name = empty.0.file_name().unwrap().to_string_lossy().into_owned();
+        let near = TempPaper::new("near", "");
+        let near_name = near.0.file_name().unwrap().to_string_lossy().into_owned();
+        near.write(&format!(
+            "# Near\n\n[a]({far_name}#the-place) [b]({far_name}#nowhere) [c](missing.md#x) [d](picture.png) [e]({empty_name}) [f](//server/x.md) [g](./{near_name}#near)\n"
+        ));
+        let mut rt = near.open(1280.0);
+        let marked = |rt: &mut Runtime<ReaderState>| {
+            rt.update(|st, tx| {
+                let texts: Vec<String> = st.reader.blocks.iter().map(|b| b.text.clone()).collect();
+                let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+                st.reader.highlights.add(&texts, &[(0, 0..4)]);
+                st.reader.after_highlights_changed(tx);
+            });
+            settle(rt, 3);
+        };
+        marked(&mut rt);
+        for (n, note) in [
+            (2, "Couldn't find missing.md"),
+            (3, "picture.png isn't a Markdown file"),
+            (4, "is empty"),
+            (5, "This kind of link isn't opened"),
+        ] {
+            rt.click(&format!("reader:link:1:{n}"));
+            settle(&mut rt, 3);
+            assert!(status(&rt).is_some_and(|s| s.ends_with(note)), "{note}: {:?}", status(&rt));
+            assert!(!has(&rt, "reader:file:"), "no question about a file that cannot open");
+            assert_eq!((rt.state.reader.generation, highlighted(&rt).len()), (0, 1));
+        }
+        rt.click("reader:link:1:6");
+        settle(&mut rt, 60);
+        assert!(!has(&rt, "reader:file:"), "a link to this very file is just an anchor");
+
+        let mut rt = near.open(1280.0);
+        rt.click("reader:link:1:0");
+        settle(&mut rt, 6);
+        assert_eq!(rt.state.reader.title, "Far");
+        let place = rt.state.reader.blocks.iter().position(|b| b.text == "The Place").unwrap();
+        let at = rect(&rt, &format!("reader:block:{place}"))[1];
+        assert!((at - TOPBAR_H - BASELINE).abs() < 1.5, "opened at the anchor: {at}");
+        assert_pipeline_matches_page(&rt);
+
+        let mut rt = near.open(1280.0);
+        rt.click("reader:link:1:1");
+        settle(&mut rt, 6);
+        assert_eq!(rt.state.reader.title, "Far");
+        assert_eq!(rt.state.reader.scroll_y, 0.0);
+        assert_eq!(status(&rt).as_deref(), Some("No section “nowhere”"));
+    }
+
+    #[test]
+    fn ui_m6b_other_files_are_turned_away_and_the_error_page_leads_on() {
+        let mut rt = render_reader(ReaderShell::bundled(), (1280.0, 800.0));
+        settle(&mut rt, 4);
+        rt.drop_files(vec![PathBuf::from("photo.png")], Some((400.0, 400.0)));
+        settle(&mut rt, 3);
+        assert_eq!(status(&rt).as_deref(), Some("photo.png isn't a Markdown file"));
+        assert_eq!(rt.state.reader.generation, 0);
+
+        let good = TempPaper::new("good", "# Good\n\nText.\n");
+        for by_drop in [true, false] {
+            let mut rt = render_reader(ReaderShell::from_path(Path::new("no-such.md")), (1280.0, 800.0));
+            settle(&mut rt, 2);
+            assert!(has(&rt, "reader:error"));
+            letter(&mut rt, "/");
+            assert!(rt.state.reader.search.is_none(), "nothing to search");
+            chord(&mut rt, 'o');
+            rt.resolve_file_dialog(Some(PathBuf::from("also-missing.md"))).unwrap();
+            settle(&mut rt, 2);
+            assert!(rt.state.reader.error.as_ref().unwrap().path.contains("also-missing.md"));
+            if by_drop {
+                rt.drop_files(vec![good.0.clone()], Some((400.0, 400.0)));
+            } else {
+                chord(&mut rt, 'o');
+                rt.resolve_file_dialog(Some(good.0.clone())).unwrap();
+            }
+            settle(&mut rt, 4);
+            assert!(!has(&rt, "reader:error"));
+            assert_fresh(&rt, 1);
+        }
     }
 }

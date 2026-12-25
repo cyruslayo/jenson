@@ -8,6 +8,7 @@ use rune::{Color, El, Link, LinkPaint, TextDecoration, Tx, row, text};
 
 use super::markdown::{Block, LinkRange, slugify};
 use super::metrics::plex_sans_medium;
+use super::search::ACTIVE_KEY;
 use super::{
     BASELINE, ReaderShell, ReaderState, SCROLLBAR_W, accent_ink, clamp_scroll, hint_width, peek_bg,
     secondary_ink, toolbar_border, top_hint_font,
@@ -33,8 +34,26 @@ pub fn strike_color() -> Color {
 #[derive(Clone, Copy, Debug)]
 pub struct Jump {
     target: usize,
+    landing: Landing,
     /// Whether the unfolded page has had its frame.
     drawn: bool,
+}
+
+impl Jump {
+    pub fn new(target: usize, landing: Landing) -> Self {
+        Self { target, landing, drawn: false }
+    }
+}
+
+/// How a jump ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Landing {
+    /// Glides until the heading rests under the top bar.
+    Heading,
+    /// The same without the way there, for a page that has just been opened.
+    HeadingAtOnce,
+    /// Brings the active search match into view, if it is not already.
+    Match,
 }
 
 /// What a link's address asks for.
@@ -65,7 +84,7 @@ pub fn destination(dest: &str) -> Destination<'_> {
     }
 }
 
-fn percent_decoded(text: &str) -> String {
+pub fn percent_decoded(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut at = 0;
@@ -110,7 +129,7 @@ pub fn elided(text: &str, width: f32) -> String {
 }
 
 /// Without control characters and the invisible marks that reorder or hide part of an address.
-fn printable(text: &str) -> String {
+pub fn printable(text: &str) -> String {
     let hidden = |c: char| {
         c.is_control()
             || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}')
@@ -204,7 +223,7 @@ impl ReaderShell {
     }
 
     /// Heading an anchor names, whether written as its slug or as its title.
-    fn anchor_target(&self, anchor: &str) -> Option<usize> {
+    pub fn anchor_target(&self, anchor: &str) -> Option<usize> {
         let decoded = percent_decoded(anchor);
         let find = |slug: &str| self.blocks.iter().position(|b| b.slug.as_deref() == Some(slug));
         find(&decoded).or_else(|| find(&slugify(&decoded)))
@@ -235,27 +254,20 @@ impl ReaderShell {
         let Some(dest) = self.link_dest(id).map(str::to_string) else {
             return;
         };
+        let from = id
+            .strip_prefix("reader:link:")
+            .and_then(|rest| rest.split_once(':')?.0.parse().ok());
         let note = match destination(&dest) {
             Destination::Anchor(anchor) => {
-                let from = id
-                    .strip_prefix("reader:link:")
-                    .and_then(|rest| rest.split_once(':')?.0.parse().ok());
-                let target = self.anchor_target(anchor);
-                if target.is_none() && !matches!(anchor, "" | "top") {
-                    Some(format!("No section “{}”", elided(&printable(anchor), 120.0)))
-                } else {
-                    self.jump_to(target.unwrap_or(0), from, tx);
-                    None
-                }
+                self.go_to_anchor(anchor, from, tx);
+                None
             }
             Destination::Web(url) => {
                 tx.open_url(url).err().map(|_| "Couldn't open that link".to_string())
             }
             Destination::File(path) => {
-                let path = path.split(['#', '?']).next().unwrap_or(path);
-                let name = path.rsplit(['/', '\\']).next().filter(|n| !n.is_empty()).unwrap_or(path);
-                let name = elided(&printable(&percent_decoded(name)), 120.0);
-                Some(format!("{name} can't be opened from here yet"))
+                self.follow_file_link(path, from, tx);
+                None
             }
             Destination::Unsupported => Some("This kind of link isn't opened".to_string()),
         };
@@ -265,12 +277,22 @@ impl ReaderShell {
         }
     }
 
-    /// Opens every fold around block `target` at once, then glides to it. `from` is the block that
-    /// holds the link; it stays put while the page above it unfolds.
-    fn jump_to(&mut self, target: usize, from: Option<usize>, tx: &mut Tx) {
-        if self.gloss_blocks.len() != self.blocks.len() {
-            return;
+    /// Opens every fold around the section `anchor` names, then glides to it. `from` is the block
+    /// that holds the link; it stays put while the page above it unfolds.
+    pub fn go_to_anchor(&mut self, anchor: &str, from: Option<usize>, tx: &mut Tx) {
+        let target = match self.anchor_target(anchor) {
+            Some(target) => target,
+            None if matches!(anchor, "" | "top") => 0,
+            None => return self.say_no_section(anchor, tx),
+        };
+        if self.gloss_blocks.len() == self.blocks.len() {
+            self.unfold_around(target, from, tx);
+            self.start_jump(Jump::new(target, Landing::Heading), tx);
         }
+    }
+
+    /// Opens every fold around block `target` at once.
+    pub fn unfold_around(&mut self, target: usize, from: Option<usize>, tx: &mut Tx) {
         let hides = |fold: &(usize, usize)| (fold.0..=fold.1).contains(&target);
         let folds: Vec<_> = self
             .pipeline
@@ -288,8 +310,11 @@ impl ReaderShell {
                 self.forget_saved_folds_in(start, end);
             }
         }
+    }
+
+    pub fn start_jump(&mut self, jump: Jump, tx: &mut Tx) {
         self.selection_toolbar = None;
-        self.pending_jump = Some(Jump { target, drawn: false });
+        self.pending_jump = Some(jump);
         tx.wake_after(Duration::ZERO);
     }
 
@@ -302,16 +327,32 @@ impl ReaderShell {
             tx.wake_after(Duration::ZERO);
             return;
         }
-        let target = jump.target;
+        let Jump { target, landing, .. } = *jump;
         self.pending_jump = None;
         if self.gloss_blocks.len() != self.blocks.len() {
+            return;
+        }
+        if landing == Landing::Match {
+            if self.search.is_some() {
+                tx.scroll_center_highlight_unless_visible_in(
+                    "reader:viewport",
+                    format!("reader:block:{target}"),
+                    ACTIVE_KEY,
+                );
+            }
             return;
         }
         let cfg = self.current_pipeline_config();
         let layout = self.pipeline.layout(&self.gloss_blocks, &cfg);
         let max = self.content_height(&layout) - self.metrics.get().viewport_h;
         let top = if target == 0 { 0.0 } else { self.block_screen_top(&layout, target) - BASELINE };
-        tx.scroll_to("reader:viewport", 0.0, clamp_scroll(top, max));
+        let top = clamp_scroll(top, max);
+        if landing == Landing::HeadingAtOnce {
+            self.scroll_y = top;
+            tx.scroll_to_instant("reader:viewport", 0.0, top);
+        } else {
+            tx.scroll_to("reader:viewport", 0.0, top);
+        }
     }
 }
 
