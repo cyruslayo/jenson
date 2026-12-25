@@ -6458,11 +6458,32 @@ mod tests {
         drag(&mut rt, from, to);
         letter(&mut rt, "h");
         assert_eq!(highlighted(&rt), ["the table.", "After"], "the drag is kept on both sides");
-        // A drag inside the table marks nothing and breaks nothing.
-        let cell = rect(&rt, "reader:cell:1:1:0");
-        drag(&mut rt, (cell[0] + 2.0, cell[1] + 12.0), (cell[0] + 40.0, cell[1] + 12.0));
-        letter(&mut rt, "h");
-        assert_eq!(rt.state.reader.highlights.items.len(), 1);
+        // A drag inside the table can be copied, marks nothing, and says why.
+        let note = Some(highlight::TABLES_NOT_HIGHLIGHTED);
+        let mut fresh = paper.open(1280.0);
+        let cell = rect(&fresh, "reader:cell:1:1:0");
+        let inside = (cell[0] + 40.0, cell[1] + 12.0);
+        assert_eq!(status(&fresh), None);
+        drag(&mut fresh, (cell[0] + 0.5, cell[1] + 12.0), inside);
+        assert_eq!(fresh.selected_text().as_deref(), Some("one"));
+        assert_eq!(status(&fresh).as_deref(), note);
+        assert!(!has(&fresh, "reader:selection:toolbar"));
+        letter(&mut fresh, "h");
+        assert!(fresh.state.reader.highlights.items.is_empty());
+        // One end in the table: the prose is marked, the cells are not.
+        for (prose, kept) in [((0, 7), "the table."), ((3, 5), "After")] {
+            for prose_first in [true, false] {
+                let mut fresh = paper.open(1280.0);
+                let prose = point_at(&fresh, prose.0, prose.1);
+                let (from, to) = if prose_first { (prose, inside) } else { (inside, prose) };
+                drag(&mut fresh, from, to);
+                assert!(has(&fresh, "reader:selection:toolbar"));
+                assert_eq!(status(&fresh), None, "the toolbar speaks for itself");
+                letter(&mut fresh, "h");
+                assert_eq!(highlighted(&fresh), [kept], "prose first: {prose_first}");
+                assert_eq!(status(&fresh).as_deref(), note);
+            }
+        }
         // The marked words now only exist in a cell: they go missing instead of landing there.
         paper.write("Intro.\n\n| A | B |\n|---|---|\n| the table. | After |\n");
         letter(&mut rt, "r");

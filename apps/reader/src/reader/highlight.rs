@@ -485,6 +485,16 @@ pub fn approximate_underline(range: Range<usize>) -> TextDecoration {
         .thickness(2.0)
 }
 
+/// Said when a drag asks for a highlight inside a table.
+pub const TABLES_NOT_HIGHLIGHTED: &str = "Tables can't be highlighted yet";
+
+fn selects_a_cell(selection: &rune::TextSelection) -> bool {
+    selection
+        .texts()
+        .iter()
+        .any(|t| t.is_selected() && t.key().is_some_and(|k| k.starts_with("reader:cell:")))
+}
+
 impl ReaderShell {
     /// What highlights anchor in: every block's text, with `""` for tables and rules.
     pub fn block_texts(&self) -> Vec<&str> {
@@ -535,13 +545,19 @@ impl ReaderShell {
     }
 
     pub fn on_selection_change(&mut self, change: &rune::SelectionChange, tx: &mut Tx) {
-        let action = change
-            .selection()
-            .filter(|_| !change.dragging())
+        let finished = change.selection().filter(|_| !change.dragging());
+        // No toolbar will come up for these, so say why.
+        let only_cells = finished
+            .is_some_and(|sel| selects_a_cell(sel) && self.authored_selection(sel).is_empty());
+        let action = finished
             .map(|sel| self.authored_selection(sel))
             .filter(|sel| !sel.is_empty())
             .map(|sel| self.selection_action(&sel));
-        if action == self.selection_toolbar {
+        if only_cells {
+            self.selection_toolbar = None;
+            self.set_status(TABLES_NOT_HIGHLIGHTED.to_string(), tx);
+            tx.instant();
+        } else if action == self.selection_toolbar {
             tx.live_only();
         } else {
             self.selection_toolbar = action;
@@ -559,12 +575,15 @@ impl ReaderShell {
 
     /// `H` or the toolbar: highlights the selection, or clears it when all of it already is.
     pub fn toggle_highlight(&mut self, tx: &mut Tx) -> bool {
-        let selection = match tx.text_selection() {
-            Some(sel) => self.authored_selection(sel),
+        let (selection, cells) = match tx.text_selection() {
+            Some(sel) => (self.authored_selection(sel), selects_a_cell(sel)),
             None => return false,
         };
+        if cells {
+            self.set_status(TABLES_NOT_HIGHLIGHTED.to_string(), tx);
+        }
         if selection.is_empty() {
-            return false;
+            return cells;
         }
         let action = self.selection_action(&selection);
         let mut highlights = std::mem::take(&mut self.highlights);

@@ -133,7 +133,7 @@ fn attach(
     let drawn = |r: &Range<usize>| r.start - within.start + offset..r.end - within.start + offset;
     let mut linked = false;
     for (n, link) in links.iter().enumerate().filter(|(_, l)| inside(&l.range)) {
-        let lit = LinkPaint::new().color(accent_ink()).underline(accent_ink());
+        let lit = LinkPaint::new().color(accent_ink());
         el = el
             .text_decoration(TextDecoration::underline(drawn(&link.range)).color(link_underline()))
             .link(

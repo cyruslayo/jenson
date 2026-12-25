@@ -6,6 +6,7 @@ use std::ops::Range;
 use rune::{Color, El, Span, col, rich, row};
 use rune_markdown::Alignment;
 
+use super::highlight::selection_wash;
 use super::markdown::{Block, TABLE_TEXT_SIZE, Table};
 use super::metrics::{
     FontMetrics, source_code_regular, source_serif_italic, source_serif_regular,
@@ -73,36 +74,39 @@ fn column_widths(block: &Block, table: &Table, room: f32) -> (Vec<f32>, f32) {
         let slack = ((room - total) / count as f32).min(COLUMN_SLACK);
         return (natural.iter().map(|w| w + slack).collect(), gap);
     }
-    // Columns narrower than an even share stay on one line; the long ones divide what is left.
-    let mut wraps = vec![true; count];
+    // Grows the columns not in `whole` from their longest word toward one line, by how much they
+    // hold. None when even the longest words need more than is left.
+    let grown = |whole: &[bool]| -> Option<Vec<f32>> {
+        let start = |c: usize| if whole[c] { natural[c] } else { least[c] };
+        let floor: f32 = (0..count).map(start).sum();
+        let part = (room - floor) / (total - floor).max(1.0);
+        (floor < room)
+            .then(|| (0..count).map(|c| start(c) + (natural[c] - start(c)) * part).collect())
+    };
+    // Best: short columns stay on one line. Next: every column wraps, and no word breaks.
+    let widths = grown(&even_share(&natural, room).1)
+        .or_else(|| grown(&vec![false; count]))
+        .unwrap_or_else(|| {
+            // Some word is too long for the page. Only the longest ones break.
+            let share = even_share(&least, room).0;
+            least.iter().map(|w| w.min(share)).collect()
+        });
+    (widths, gap)
+}
+
+/// The width at which columns capped to it fill `room`, and which columns stay under the cap.
+fn even_share(widths: &[f32], room: f32) -> (f32, Vec<bool>) {
+    let mut under = vec![false; widths.len()];
     let mut left = room;
     loop {
-        let share = left / wraps.iter().filter(|w| **w).count().max(1) as f32;
-        let Some(c) = (0..count).find(|&c| wraps[c] && natural[c] <= share) else {
-            break;
+        let open = under.iter().filter(|u| !**u).count().max(1);
+        let share = left / open as f32;
+        let Some(c) = (0..widths.len()).find(|&c| !under[c] && widths[c] <= share) else {
+            return (share, under);
         };
-        wraps[c] = false;
-        left -= natural[c];
+        under[c] = true;
+        left -= widths[c];
     }
-    let sum = |of: &[f32], wraps: &[bool]| -> f32 {
-        of.iter().zip(wraps).filter(|(_, w)| **w).map(|(v, _)| v).sum()
-    };
-    if sum(&least, &wraps) > left {
-        wraps.fill(true);
-        left = room;
-    }
-    let (floor, wanted) = (sum(&least, &wraps), sum(&natural, &wraps));
-    let widths = (0..count)
-        .map(|c| match wraps[c] {
-            false => natural[c],
-            true if floor < left => {
-                least[c] + (natural[c] - least[c]) * (left - floor) / (wanted - floor)
-            }
-            // Not even the longest words fit: they break inside their cells.
-            true => least[c] * left / floor,
-        })
-        .collect();
-    (widths, gap)
 }
 
 pub fn render_table(shell: &ReaderShell, idx: usize, block: &Block, table: &Table, room: f32) -> El {
@@ -167,11 +171,14 @@ fn render_cell(
         })
         .collect();
     let font = serif_font(TABLE_TEXT_SIZE, if header { 600.0 } else { 400.0 }, TABLE_LINE_H);
-    // Not selectable: a highlight cannot be anchored in a cell yet.
+    // Selectable, so it can be copied, but under its own key: highlights only anchor in
+    // `reader:text:*` and leave cells out (see `TABLES_NOT_HIGHLIGHTED`).
     let el = rich(&block.text[cell.clone()], spans)
         .font(font)
         .font_features([(*b"tnum", 1)])
         .color(ink())
+        .selectable(true)
+        .selection_color(selection_wash())
         .wrap()
         .wrap_anywhere();
     let el = match align {
@@ -224,5 +231,16 @@ mod tests {
         let many = format!("|{}\n|{}\n|{}\n", "Heading |".repeat(24), "---|".repeat(24), "value |".repeat(24));
         widths(&many, 456.0);
         widths("| |\n|---|\n", 660.0);
+        // Short columns give up their single line before any word breaks.
+        let word = "w".repeat(24);
+        let tight = widths(&format!("| A | B | C |\n|---|---|---|\n| two words here | two words here | {word} {word} |\n"), 456.0).0;
+        assert!(tight[0] > 40.0 && tight[2] > 270.0, "{tight:?}");
+        // One word longer than the page breaks alone; its neighbors keep theirs.
+        let path = "unbroken_identifier".repeat(8);
+        let table = format!("| Key | Value | OK |\n|---|---|:-:|\n| {path} | short | yes |\n");
+        for room in [660.0, 456.0] {
+            let fitted = widths(&table, room).0;
+            assert!(fitted[1] > 38.0 && fitted[2] > 22.0 && fitted[0] > 200.0, "{fitted:?}");
+        }
     }
 }
