@@ -1032,7 +1032,8 @@ jobs:
           Assert-Constructs $m6n "ui_m6a_gfm_narrow" 760.0
           $m6t = Find-Rect $m6n "reader:table:3"
           $m6c = Find-Rect $m6n "reader:gloss:interline:2"
-          if ($m6c[1] -lt ($m6t[1] + $m6t[3] - 0.5) -or ($m6c[1] + $m6c[3]) -gt ((Find-Rect $m6n "reader:block:4")[1] + 0.5)) { throw "ui_m6a_gfm_narrow gloss must open between the table and the next block" }
+          $m6gap = $m6c[1] - ($m6t[1] + $m6t[3])
+          if ($m6gap -lt 8 -or $m6gap -gt 12 -or ($m6c[1] + $m6c[3]) -gt ((Find-Rect $m6n "reader:block:4")[1] + 0.5)) { throw "ui_m6a_gfm_narrow gloss must open 8-12 px below the table and above the next block, gap $m6gap" }
 
           $m6f = Read-Tree "verification/out/ui_m6a_anchor_folded.tree.json"
           if ((Has-Key $m6f "reader:block:13") -or -not (Has-Key-Prefix $m6f "reader:fold:spine:")) { throw "ui_m6a_anchor_folded must fold the target section" }

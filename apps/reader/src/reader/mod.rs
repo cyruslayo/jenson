@@ -541,6 +541,10 @@ pub fn pipeline_config(margin_mode: bool) -> PipelineConfig {
     }
 }
 
+/// Space between a table's last rule and a gloss opened from inside it. Part of the table's own
+/// bottom margin, so nothing below moves.
+const TABLE_GLOSS_GAP: f32 = 10.0;
+
 /// Vertical margins `(top, bottom)` in points for a block, before adjacent-margin collapsing.
 pub fn block_margins(kind: &BlockKind) -> (f32, f32) {
     match kind {
@@ -3316,10 +3320,14 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
                         ScreenGlossPlacement::Interline { y0, .. } => y0.0,
                         _ => SubPx(0),
                     });
-                    let block_mb = if visible_cards.is_empty() {
-                        bottom
-                    } else {
-                        0.0
+                    // Open cards sit inside the block's bottom margin, which stays the same in all.
+                    let (block_mb, card_mb) = match block.kind {
+                        _ if visible_cards.is_empty() => (bottom, 0.0),
+                        BlockKind::Table(_) => {
+                            let gap = TABLE_GLOSS_GAP.min(bottom);
+                            (gap, bottom - gap)
+                        }
+                        _ => (0.0, bottom),
                     };
                     let is_h1 = idx == 0 && shell.leading_h1;
                     let cue_sig = block_cue_signature(shell, idx);
@@ -3394,7 +3402,7 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
                                 false,
                                 column_w,
                             ) {
-                                let mb = if ci == last { bottom } else { 0.0 };
+                                let mb = if ci == last { card_mb } else { 0.0 };
                                 column = column.child(card.mb(mb));
                             }
                         }
@@ -6497,10 +6505,13 @@ mod tests {
         let mut rt = open_showcase(760.0);
         let table = block_with(&rt, "Leading");
         rt.click(&format!("reader:cue:{table}:2"));
-        settle(&mut rt, 24);
+        settle(&mut rt, 4);
+        assert_pipeline_matches_page(&rt);
+        settle(&mut rt, 20);
         let (grid, card) = (rect(&rt, &format!("reader:table:{table}")), rect(&rt, "reader:gloss:interline:2"));
         let next = rect(&rt, &format!("reader:block:{}", table + 1));
-        assert!(card[1] >= grid[1] + grid[3] - 0.5 && card[1] + card[3] <= next[1] + 0.5);
+        assert!((card[1] - (grid[1] + grid[3]) - TABLE_GLOSS_GAP).abs() < 0.6, "the card clears the rule");
+        assert!((next[1] - (card[1] + card[3]) - 14.0).abs() < 0.6, "the rest of the margin follows it");
         assert_pipeline_matches_page(&rt);
         press_escape(&mut rt);
         settle(&mut rt, 24);
