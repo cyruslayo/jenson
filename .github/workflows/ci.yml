@@ -1118,6 +1118,8 @@ jobs:
           Assert-No-Shift $m5h $m7q "ui_m6b_file_confirm"
           if ((Get-Label $m7q "reader:file:confirm") -ne "Discard 1 highlight and open ui_m6b_drop.md?") { throw "ui_m6b_file_confirm asks the wrong question: $(Get-Label $m7q 'reader:file:confirm')" }
           foreach ($k in @("reader:file:open", "reader:file:cancel")) { $null = Find-Rect $m7q $k }
+          $m7slip = Find-Rect $m7q "reader:file:confirm"
+          if ($m7slip[0] -lt 887.5) { throw "ui_m6b_file_confirm must stay in the margin lane, got $m7slip" }
           $m7o = Read-Tree "verification/out/ui_m6b_file_opened.tree.json"
           Assert-Clean $m7o "ui_m6b_file_opened" 1280.0
           foreach ($p in @("reader:file:", "reader:highlight:", "reader:topbar:focus", "reader:wear:")) { if (Has-Key-Prefix $m7o $p) { throw "ui_m6b_file_opened must leave no $p behind" } }

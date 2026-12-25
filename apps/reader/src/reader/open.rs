@@ -7,8 +7,9 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use rune::{Color, Cursor, El, FileDialogOptions, Tx, row, text};
+use rune::{Color, Cursor, El, FileDialogOptions, Tx, col, row, text};
 
+use super::gloss::{MARGIN_CARD_W, is_margin_mode};
 use super::links::{Jump, Landing, elided, percent_decoded, printable};
 use super::search::{SLIP_GAP, SLIP_H};
 use super::{
@@ -21,6 +22,7 @@ const NAME_MAX_W: f32 = 160.0;
 const CONFIRM_PAD_X: f32 = 12.0;
 const CONFIRM_GAP: f32 = 6.0;
 const BUTTON_PAD_X: f32 = 6.0;
+const CONFIRM_TWO_LINE_H: f32 = 58.0;
 
 /// A file waiting for the reader to let go of the highlights on this page.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -233,36 +235,58 @@ fn button(key: &'static str, label: &'static str, color: Color, press: fn(&mut R
         .child(text(label).font(top_hint_font()).color(color))
 }
 
-/// `Discard 2 highlights and open notes.md?  Open · Cancel`
+/// `Discard 2 highlights and open notes.md?  Open · Cancel`, on two lines where there is a margin
+/// lane, so that the slip stays off the prose.
 pub fn render_confirm(shell: &ReaderShell, pending: &PendingOpen, window_w: f32, right: f32) -> El {
     let right = right.max(SCROLLBAR_W + SLIP_GAP);
+    let in_margin = is_margin_mode(window_w);
     let count = shell.highlights.items.len();
     let lead = format!("Discard {count} highlight{} and open ", if count == 1 { "" } else { "s" });
-    let buttons = hint_width("Open") + hint_width("·") + hint_width("Cancel") + 4.0 * BUTTON_PAD_X;
-    let fixed = hint_width(&lead) + hint_width("?") + buttons + 3.0 * CONFIRM_GAP + 2.0 * CONFIRM_PAD_X;
-    let name = short_name(&pending.path, (window_w - right - SLIP_GAP - fixed).clamp(24.0, NAME_MAX_W));
+    let buttons_w =
+        hint_width("Open") + hint_width("·") + hint_width("Cancel") + 4.0 * BUTTON_PAD_X + 2.0 * CONFIRM_GAP;
+    let (room, beside) = if in_margin {
+        (MARGIN_CARD_W, 0.0)
+    } else {
+        (window_w - right - SLIP_GAP, CONFIRM_GAP + buttons_w)
+    };
+    let fixed = hint_width(&lead) + hint_width("?") + beside + 2.0 * CONFIRM_PAD_X;
+    let name = short_name(&pending.path, (room - fixed).clamp(24.0, NAME_MAX_W));
     let question = format!("{lead}{name}?");
     let question_w = hint_width(&question);
-    row()
-        .key("reader:file:confirm")
-        .pin(None, Some(TOPBAR_H + SLIP_GAP), Some(right), None)
-        .w(question_w + buttons + 3.0 * CONFIRM_GAP + 2.0 * CONFIRM_PAD_X)
-        .h(SLIP_H)
-        .px(CONFIRM_PAD_X)
+    let buttons = row()
         .gap(CONFIRM_GAP)
         .items_center()
+        .child(button("reader:file:open", "Open", accent_ink(), |shell, tx| shell.confirm_open(tx)))
+        .child(text("·").font(top_hint_font()).color(secondary_ink()))
+        .child(button("reader:file:cancel", "Cancel", secondary_ink(), |shell, tx| {
+            shell.cancel_open(tx);
+        }));
+    let slip = if in_margin {
+        // The last button's own padding hangs into the slip's, so its label ends with the question.
+        col()
+            .h(CONFIRM_TWO_LINE_H)
+            .justify_center()
+            .gap(2.0)
+            .child(row().w(question_w).justify_end().child(text(question.clone()).font(top_hint_font()).color(ink())))
+            .child(row().w(question_w + BUTTON_PAD_X).justify_end().child(buttons))
+    } else {
+        row()
+            .h(SLIP_H)
+            .gap(CONFIRM_GAP)
+            .items_center()
+            .child(text(question.clone()).font(top_hint_font()).color(ink()).w(question_w))
+            .child(buttons)
+    };
+    slip.key("reader:file:confirm")
+        .pin(None, Some(TOPBAR_H + SLIP_GAP), Some(right), None)
+        .w(question_w + beside + 2.0 * CONFIRM_PAD_X)
+        .px(CONFIRM_PAD_X)
         .fill(peek_bg())
         .border(1.0, toolbar_border())
         .box_shadow(slip_shadow())
         .radius(4.0)
         .role("dialog")
-        .label(question.clone())
-        .child(text(question).font(top_hint_font()).color(ink()).w(question_w))
-        .child(button("reader:file:open", "Open", accent_ink(), |shell, tx| shell.confirm_open(tx)))
-        .child(text("·").font(top_hint_font()).color(secondary_ink()))
-        .child(button("reader:file:cancel", "Cancel", secondary_ink(), |shell, tx| {
-            shell.cancel_open(tx);
-        }))
+        .label(question)
 }
 
 #[cfg(test)]

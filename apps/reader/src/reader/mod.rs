@@ -7054,6 +7054,26 @@ mod tests {
         settle(&mut rt, 4);
         assert_fresh(&rt, 1);
 
+        // Where there is a margin lane, the question stays in it, whatever the file is called.
+        for width in [1120.0, 1280.0, 1600.0] {
+            for name in ["b", "a-rather-long-file-name-that-will-not-fit"] {
+                let paper = TempPaper::new(&format!("wide{width}"), SAMPLE_PAPER);
+                let other = TempPaper::new(&format!("{name}-{width}"), "# Other\n");
+                let mut rt = paper.open(width);
+                mark(&mut rt, "It is to place information where it");
+                rt.drop_files(vec![other.0.clone()], Some((300.0, 400.0)));
+                settle(&mut rt, 3);
+                let slip = rect(&rt, "reader:file:confirm");
+                assert!(slip[0] >= gloss::margin_lane_x(width, COLUMN_W) - 0.5, "{width}: {slip:?}");
+                for key in ["reader:file:open", "reader:file:cancel"] {
+                    let at = rect(&rt, key);
+                    assert!(at[0] >= slip[0] && at[0] + at[2] <= slip[0] + slip[2], "{at:?} in {slip:?}");
+                    assert!(at[1] >= slip[1] && at[1] + at[3] <= slip[1] + slip[3], "{at:?} in {slip:?}");
+                }
+                assert!(!rt.elements().iter().any(|e| e.text_cut));
+            }
+        }
+
         // Narrow windows keep the whole question on screen, and a file that has gone costs nothing.
         for width in [760.0, 520.0] {
             let paper = TempPaper::new(&format!("narrow{width}"), SAMPLE_PAPER);
