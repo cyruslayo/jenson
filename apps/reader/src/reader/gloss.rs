@@ -5,11 +5,16 @@
 //! math stay unit-testable. `reader/mod.rs` owns the Rune shell wiring and `fluid-gloss` state.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use fluid_gloss::{GlossId, SubPx};
 use rune::Span;
 
-use super::markdown::{Block, BlockKind, parse_inline};
+use rune_markdown::{CodeBlockKind, Event, Parser, Tag, TagEnd};
+
+use super::markdown::{
+    Block, BlockKind, LinkRange, front_matter_len, normalize, options, parse_inline,
+};
 use super::metrics::{source_serif_italic, source_serif_regular};
 
 /// Minimum viewport width for the wide margin lane.
@@ -129,6 +134,8 @@ pub struct GlossDef {
     /// Smart-punctuated plain card body.
     pub body: String,
     pub body_spans: Vec<Span>,
+    pub body_links: Vec<LinkRange>,
+    pub body_strikes: Vec<Range<usize>>,
     /// Clickable nested citation cues inside `body`.
     pub nested_cues: Vec<Cue>,
 }
@@ -195,34 +202,92 @@ struct RawTerm {
     body: String,
 }
 
-fn is_fence(line: &str) -> Option<(char, usize)> {
-    let t = line.trim_start();
-    let ch = t.chars().next()?;
-    if ch != '`' && ch != '~' {
-        return None;
-    }
-    let count = t.chars().take_while(|&c| c == ch).count();
-    (count >= 3).then_some((ch, count))
+/// What the Markdown parser makes of one source line, as far as definitions care.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LineRole {
+    Prose,
+    /// Fenced code, HTML, or front matter: shown as written, so never read as a definition.
+    Opaque,
+    /// Indented code, unless it continues a footnote.
+    Indented,
+    /// Line of a heading outside quotes and lists.
+    Heading(u8, String),
 }
 
-fn is_fence_close(line: &str, fence: char, min_len: usize) -> bool {
-    let t = line.trim_start();
-    let count = t.chars().take_while(|&c| c == fence).count();
-    count >= min_len && t[count..].trim().is_empty()
+/// Classifies every line of a normalized source with the parser that renders it, so a definition
+/// is never found where the page shows code, nor missed where it shows prose.
+fn line_roles(source: &str) -> Vec<LineRole> {
+    let starts: Vec<usize> = std::iter::once(0)
+        .chain(source.match_indices('\n').map(|(at, _)| at + 1))
+        .collect();
+    let line_at = |at: usize| starts.partition_point(|&start| start <= at) - 1;
+    let mut roles = vec![LineRole::Prose; starts.len()];
+    let mut mark = |range: Range<usize>, role: LineRole| {
+        if !range.is_empty() {
+            roles[line_at(range.start)..=line_at(range.end - 1)].fill(role);
+        }
+    };
+    let front = front_matter_len(source);
+    mark(0..front, LineRole::Opaque);
+    let mut heading: Option<String> = None;
+    let mut depth = 0usize;
+    for (event, range) in Parser::new_ext(&source[front..], options()).into_offset_iter() {
+        let range = range.start + front..range.end + front;
+        match event {
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Indented)) => mark(range, LineRole::Indented),
+            Event::Start(Tag::CodeBlock(_) | Tag::HtmlBlock) => mark(range, LineRole::Opaque),
+            Event::Start(Tag::BlockQuote(_) | Tag::List(_)) => depth += 1,
+            Event::End(TagEnd::BlockQuote(_) | TagEnd::List(_)) => depth -= 1,
+            Event::Start(Tag::Heading { .. }) if depth == 0 => heading = Some(String::new()),
+            Event::Text(text) | Event::Code(text) => {
+                if let Some(heading) = &mut heading {
+                    heading.push_str(&text);
+                }
+            }
+            Event::End(TagEnd::Heading(level)) => {
+                if let Some(text) = heading.take() {
+                    mark(range, LineRole::Heading(level as u8, text));
+                }
+            }
+            _ => {}
+        }
+    }
+    roles
 }
 
-fn heading_info(line: &str) -> Option<(u8, &str)> {
-    let hashes = line.chars().take_while(|&c| c == '#').count();
-    if hashes == 0 || hashes > 6 {
-        return None;
-    }
-    let after = &line[hashes..];
-    if !after.is_empty() && !after.starts_with(' ') && !after.starts_with('\t') {
-        return None;
-    }
-    let content = after.trim();
-    let content = content.trim_end_matches('#').trim_end();
-    Some((hashes.min(3) as u8, content))
+/// For every line, the footnote definition it belongs to and what it adds: `[^1]: …` or `[1]: …`,
+/// its indented continuation lines, and indented paragraphs after a blank line.
+fn definition_lines<'a>(lines: &[&'a str], roles: &[LineRole]) -> Vec<Option<(u32, &'a str)>> {
+    let mut open: Option<u32> = None;
+    let mut after_blank = false;
+    lines
+        .iter()
+        .zip(roles)
+        .map(|(&line, role)| {
+            if matches!(role, LineRole::Opaque | LineRole::Heading(..)) {
+                open = None;
+                return None;
+            }
+            if line.trim().is_empty() {
+                after_blank = true;
+                return None;
+            }
+            let was_after_blank = std::mem::take(&mut after_blank);
+            if *role == LineRole::Prose
+                && let Some((number, body)) = footnote_def(line)
+            {
+                open = Some(number);
+                return Some((number, body.trim()));
+            }
+            let continues = if was_after_blank {
+                line.starts_with("    ") || line.starts_with('\t')
+            } else {
+                line.starts_with(' ') || line.starts_with('\t')
+            };
+            open = open.filter(|_| continues);
+            open.map(|number| (number, line.trim()))
+        })
+        .collect()
 }
 
 fn footnote_def(line: &str) -> Option<(u32, &str)> {
@@ -390,58 +455,47 @@ enum Section {
     Notation,
 }
 
+impl Section {
+    fn named(heading: &str) -> Self {
+        match heading.trim().to_ascii_lowercase().as_str() {
+            "references" => Self::References,
+            "glossary" => Self::Glossary,
+            "notation" => Self::Notation,
+            _ => Self::Body,
+        }
+    }
+}
+
 fn raw_glosses(source: &str) -> RawGlosses {
-    let normalized = source.replace("\r\n", "\n").replace('\r', "\n");
+    let normalized = normalize(source);
     let lines: Vec<&str> = normalized.split('\n').collect();
+    let roles = line_roles(&normalized);
     let mut out = RawGlosses::default();
     let mut section = Section::Body;
-    let mut fence: Option<(char, usize)> = None;
     let mut pending_ref: Option<u32> = None;
     let mut pending_term: Option<usize> = None;
 
-    for &line in &lines {
-        if let Some((f, min_len)) = fence {
-            if is_fence_close(line, f, min_len) {
-                fence = None;
+    for ((&line, role), definition) in
+        lines.iter().zip(&roles).zip(definition_lines(&lines, &roles))
+    {
+        // Definitions may appear in any section.
+        if let Some((number, body)) = definition {
+            let entry = out.refs.entry(number).or_default();
+            if !entry.is_empty() && !body.is_empty() {
+                entry.push(' ');
             }
-            continue;
-        }
-        if let Some((f, min_len)) = is_fence(line) {
-            fence = Some((f, min_len));
+            entry.push_str(body);
             pending_ref = None;
             pending_term = None;
             continue;
         }
         let trimmed = line.trim();
-        if trimmed.is_empty() {
+        if *role != LineRole::Prose || trimmed.is_empty() {
             pending_ref = None;
             pending_term = None;
-            continue;
-        }
-        if let Some((level, text)) = heading_info(line) {
-            pending_ref = None;
-            pending_term = None;
-            if level == 2 || level == 1 {
-                let lower = text.trim().to_ascii_lowercase();
-                section = match lower.as_str() {
-                    "references" => Section::References,
-                    "glossary" => Section::Glossary,
-                    "notation" => Section::Notation,
-                    _ => Section::Body,
-                };
+            if let LineRole::Heading(1 | 2, text) = role {
+                section = Section::named(text);
             }
-            continue;
-        }
-
-        // Footnote/reference definitions may appear in any section: `[^1]: ...` or `[1]: ...`.
-        if let Some((number, body)) = footnote_def(line) {
-            let entry = out.refs.entry(number).or_default();
-            if !entry.is_empty() {
-                entry.push(' ');
-            }
-            entry.push_str(body.trim());
-            pending_ref = Some(number);
-            pending_term = None;
             continue;
         }
 
@@ -513,40 +567,34 @@ fn raw_glosses(source: &str) -> RawGlosses {
 }
 
 /// Strips `[^n]: ...` / `[n]: ...` footnote definition blocks (and indented continuations) so the
-/// page body does not render definitions twice. Fenced code is left untouched.
+/// page body does not render definitions twice. Code and HTML are left untouched, and so is
+/// `[1]: https://…`: the parser reads that as a link definition, which draws nothing and lets
+/// `[text][1]` find its address.
 pub fn strip_footnote_definition_lines(source: &str) -> String {
-    let normalized = source.replace("\r\n", "\n").replace('\r', "\n");
+    let normalized = normalize(source);
     let lines: Vec<&str> = normalized.split('\n').collect();
+    let definitions = definition_lines(&lines, &line_roles(&normalized));
     let mut out: Vec<&str> = Vec::with_capacity(lines.len());
-    let mut fence: Option<(char, usize)> = None;
-    let mut in_def = false;
-    for &line in &lines {
-        if let Some((f, min_len)) = fence {
-            out.push(line);
-            if is_fence_close(line, f, min_len) {
-                fence = None;
-            }
-            continue;
-        }
-        if let Some((f, min_len)) = is_fence(line) {
-            fence = Some((f, min_len));
-            in_def = false;
+    // A link definition cannot interrupt a paragraph.
+    let mut may_define = true;
+    for (idx, &line) in lines.iter().enumerate() {
+        if definitions[idx].is_none() {
+            may_define = line.trim().is_empty();
             out.push(line);
             continue;
         }
-        if footnote_def(line).is_some() {
-            in_def = true;
-            continue;
+        let continued = footnote_def(line).is_none()
+            || definitions.get(idx + 1).copied().flatten().is_some_and(|_| footnote_def(lines[idx + 1]).is_none());
+        if may_define && !continued && is_link_definition(line) {
+            out.push(line);
         }
-        if in_def && (line.starts_with(' ') || line.starts_with('\t')) && !line.trim().is_empty() {
-            continue;
-        }
-        if !line.trim().is_empty() {
-            in_def = false;
-        }
-        out.push(line);
     }
     out.join("\n")
+}
+
+fn is_link_definition(line: &str) -> bool {
+    let parser = Parser::new_ext(line, options());
+    !parser.reference_definitions().is_empty() && parser.into_offset_iter().next().is_none()
 }
 
 fn in_ranges(ranges: &[(usize, usize)], start: usize, end: usize) -> bool {
@@ -591,14 +639,14 @@ fn term_boundary_ok(text: &str, start: usize, end: usize, term: &str) -> bool {
 
 fn collect_cues_in_text(
     text: &str,
-    mono_ranges: &[(usize, usize)],
+    skip: &[(usize, usize)],
     refs: &BTreeMap<u32, String>,
     terms: &[(GlossId, String)],
     allow_terms: bool,
 ) -> Vec<Cue> {
     let mut cues: Vec<Cue> = Vec::new();
     let mut seen_gloss: Vec<GlossId> = Vec::new();
-    let mut occupied: Vec<(usize, usize)> = mono_ranges.to_vec();
+    let mut occupied: Vec<(usize, usize)> = skip.to_vec();
 
     // Citations first.
     let mut i = 0usize;
@@ -672,15 +720,9 @@ fn collect_cues_in_text(
 
 fn block_is_definition_block(idx: usize, blocks: &[Block], section: &mut Section) -> bool {
     let block = &blocks[idx];
-    if let BlockKind::Heading(level) = block.kind {
+    if let Some(level) = block.heading_level() {
         if level <= 2 {
-            let lower = block.label.trim().to_ascii_lowercase();
-            *section = match lower.as_str() {
-                "references" => Section::References,
-                "glossary" => Section::Glossary,
-                "notation" => Section::Notation,
-                _ => Section::Body,
-            };
+            *section = Section::named(&block.label);
         }
         return true;
     }
@@ -695,6 +737,10 @@ fn block_is_definition_block(idx: usize, blocks: &[Block], section: &mut Section
     }
 }
 
+fn link_ranges(links: &[LinkRange]) -> Vec<(usize, usize)> {
+    links.iter().map(|l| (l.range.start, l.range.end)).collect()
+}
+
 /// Parses references, nested citation links, glossary/notation entries, and prose-only cues for
 /// the rendered `blocks`.
 pub fn parse_gloss_document(source: &str, blocks: &[Block]) -> GlossDocument {
@@ -703,7 +749,7 @@ pub fn parse_gloss_document(source: &str, blocks: &[Block]) -> GlossDocument {
     let mut defs: Vec<GlossDef> = Vec::new();
     for (&number, body_raw) in &raw.refs {
         let inline = parse_inline(body_raw, CARD_BODY_SIZE);
-        let nested = collect_cues_in_text(&inline.plain, &[], &raw.refs, &[], false)
+        let nested = collect_cues_in_text(&inline.plain, &link_ranges(&inline.links), &raw.refs, &[], false)
             .into_iter()
             .filter(|cue| cue.gloss_id != GlossId(number))
             .collect();
@@ -713,6 +759,8 @@ pub fn parse_gloss_document(source: &str, blocks: &[Block]) -> GlossDocument {
             header: format!("REFERENCE [{}]", number),
             body: inline.plain,
             body_spans: inline.spans,
+            body_links: inline.links,
+            body_strikes: inline.strikes,
             nested_cues: nested,
         });
     }
@@ -721,13 +769,15 @@ pub fn parse_gloss_document(source: &str, blocks: &[Block]) -> GlossDocument {
     for (idx, term) in raw.terms.iter().enumerate() {
         let id = GlossId(TERM_GLOSS_BASE + idx as u32);
         let inline = parse_inline(&term.body, CARD_BODY_SIZE);
-        let nested = collect_cues_in_text(&inline.plain, &[], &raw.refs, &[], false);
+        let nested = collect_cues_in_text(&inline.plain, &link_ranges(&inline.links), &raw.refs, &[], false);
         defs.push(GlossDef {
             id,
             kind: GlossKind::Notation { term_index: idx },
             header: format!("{} · {}", term.kind_label, term.term),
             body: inline.plain,
             body_spans: inline.spans,
+            body_links: inline.links,
+            body_strikes: inline.strikes,
             nested_cues: nested,
         });
         terms.push((id, term.term.clone()));
@@ -741,21 +791,24 @@ pub fn parse_gloss_document(source: &str, blocks: &[Block]) -> GlossDocument {
         let eligible = !is_def
             && !matches!(
                 block.kind,
-                BlockKind::Heading(_) | BlockKind::Code
+                BlockKind::Heading(_) | BlockKind::Code | BlockKind::Source | BlockKind::Rule
             );
         if !eligible || block.text.is_empty() {
             cue_blocks.push(Vec::new());
             continue;
         }
-        let mono_ranges: Vec<(usize, usize)> = block
-            .spans
-            .iter()
-            .filter(|s| s.mono)
-            .map(|s| (s.start as usize, s.end as usize))
-            .collect();
+        // Inline code is not prose, and a link already has somewhere to go.
+        let mut skip = link_ranges(&block.links);
+        skip.extend(
+            block
+                .spans
+                .iter()
+                .filter(|s| s.mono)
+                .map(|s| (s.start as usize, s.end as usize)),
+        );
         cue_blocks.push(collect_cues_in_text(
             &block.text,
-            &mono_ranges,
+            &skip,
             &raw.refs,
             &terms,
             true,
@@ -972,6 +1025,75 @@ span anchor [3]
         assert_eq!(empty.defs.len(), 0);
         assert_eq!(parse_gloss_document("", &[]).defs.len(), 0);
         let _ = parse_gloss_document("## References\n[\n[1]:\n-\n## Glossary\n- **\n", &parse_markdown("## References"));
+    }
+
+    /// Definitions are found with the parser that draws the page, so neither can disagree about
+    /// what is code, what is a heading, and what belongs to a note.
+    #[test]
+    fn definitions_agree_with_the_rendered_page() {
+        let md = "Body [1], [2], [3] and [the site][2].
+
+[1]: A note.
+
+    Its second paragraph.
+
+[2]: https://two.test
+[3]: https://three.test
+    with a comment
+
+    [4]: indented code
+
+<pre>
+[5]: raw html
+</pre>
+
+- item
+
+  ```
+  [6]: fenced in a list
+  ```
+
+Notation
+--------
+
+- **α** — See [2] or <https://alpha.test>.
+";
+        let body = strip_footnote_definition_lines(md);
+        let blocks = parse_markdown(&body);
+        let doc = parse_gloss_document(md, &blocks);
+        let bodies: Vec<_> = doc.defs.iter().map(|d| (d.id.0, d.body.as_str())).collect();
+        assert_eq!(
+            bodies,
+            [
+                (1, "A note. Its second paragraph."),
+                (2, "https://two.test"),
+                (3, "https://three.test with a comment\u{a0}[4]: indented code"),
+                (TERM_GLOSS_BASE, "See\u{a0}[2] or https://alpha.test."),
+            ]
+        );
+        assert_eq!(doc.defs[1].body_links[0].dest, "https://two.test");
+        assert_eq!(doc.defs[3].nested_cues.len(), 1);
+        // The page shows every definition once, as a gloss, and everything else as written.
+        assert_eq!(blocks[0].text, "Body\u{a0}[1],\u{a0}[2],\u{a0}[3] and the site.");
+        assert_eq!(blocks[0].links[0].dest, "https://two.test");
+        assert_eq!(doc.cue_blocks[0].len(), 3);
+        let shown: Vec<_> = blocks.iter().map(|b| b.text.as_str()).collect();
+        assert!(!shown.iter().any(|t| t.contains("A note") || t.contains("second paragraph")), "{shown:?}");
+        assert!(shown.contains(&"[6]: fenced in a list"), "{shown:?}");
+        assert!(shown.iter().any(|t| t.contains("[5]: raw html")), "{shown:?}");
+    }
+
+    #[test]
+    fn cues_reach_table_cells_but_not_links_rules_or_source() {
+        let md = "| Term | Source |\n|---|---|\n| span anchor | [1] |\n\n[span anchor](x.md) and span anchor\n\n---\n\n<p>span anchor [1]</p>\n\n[1]: Note.\n\n## Glossary\n\n- **span anchor** — Quote-bound.\n";
+        let blocks = parse_markdown(&strip_footnote_definition_lines(md));
+        let doc = parse_gloss_document(md, &blocks);
+        let shown: Vec<Vec<&str>> =
+            doc.cue_blocks.iter().map(|cues| cues.iter().map(|c| c.display.as_str()).collect()).collect();
+        assert_eq!(shown[0], ["span anchor", "[1]"]);
+        assert_eq!(shown[1], ["span anchor"]);
+        assert_eq!(doc.cue_blocks[1][0].start, "span anchor and ".len());
+        assert!(shown[2].is_empty() && shown[3].is_empty());
     }
 
     #[test]

@@ -35,13 +35,6 @@ impl SectionRange {
     }
 }
 
-fn heading_level(block: &Block) -> Option<u8> {
-    match block.kind {
-        BlockKind::Heading(level) => Some(level),
-        _ => None,
-    }
-}
-
 /// Extract every collapsible `H2`/`H3` section range from `blocks`.
 ///
 /// Empty sections (`h + 1 == end`, a heading immediately followed by a peer/parent heading or
@@ -50,7 +43,7 @@ fn heading_level(block: &Block) -> Option<u8> {
 pub fn extract_section_ranges(blocks: &[Block]) -> Vec<SectionRange> {
     let mut out = Vec::new();
     for (h, block) in blocks.iter().enumerate() {
-        let Some(level) = heading_level(block) else {
+        let Some(level) = block.heading_level() else {
             continue;
         };
         if level != 2 && level != 3 {
@@ -58,7 +51,7 @@ pub fn extract_section_ranges(blocks: &[Block]) -> Vec<SectionRange> {
         }
         let mut end = h + 1;
         while end < blocks.len() {
-            if let Some(next_level) = heading_level(&blocks[end])
+            if let Some(next_level) = blocks[end].heading_level()
                 && next_level <= level
             {
                 break;
@@ -96,7 +89,10 @@ fn opening_prose(blocks: &[Block], start: usize, end_excl: usize) -> Option<&str
     let mut i = start.min(end);
     while i < end {
         let block = &blocks[i];
-        if !matches!(block.kind, BlockKind::Heading(_) | BlockKind::Code) {
+        if matches!(
+            block.kind,
+            BlockKind::Paragraph | BlockKind::Quote | BlockKind::ListItem { .. }
+        ) {
             let text = block.label.trim();
             if !text.is_empty() {
                 return Some(text);
@@ -120,14 +116,14 @@ pub fn blocks_label(count: usize) -> String {
 pub fn fold_title(blocks: &[Block], start: usize, end: usize) -> Option<String> {
     let name = |b: &Block| Some(b.label.trim().to_string()).filter(|t| !t.is_empty());
     let first = blocks.get(start)?;
-    let level = heading_level(first)?;
+    let level = first.heading_level()?;
     let title = name(first).unwrap_or_else(|| "Section".to_string());
     let last = blocks
         .get(start + 1..=end.min(blocks.len() - 1))
         .unwrap_or_default()
         .iter()
         .rev()
-        .find(|b| heading_level(b).is_some_and(|l| l <= level))
+        .find(|b| b.heading_level().is_some_and(|l| l <= level))
         .and_then(name);
     Some(match last {
         Some(last) => format!("{title} … {last}"),
@@ -350,6 +346,28 @@ mod tests {
         assert!(section_for_heading(&sections, 0).is_none(), "H1 never folds");
         assert!(section_for_heading(&sections, 7).is_none(), "empty H3 never folds");
         assert!(section_for_heading(&sections, 4).is_some());
+    }
+
+    #[test]
+    fn h4_does_not_end_h3_fold() {
+        let md = "## Two\n\nBody.\n\n### Three\n\nA.\n\n#### Four\n\nB.\n\n##### Five\n\n###### Six\n\nC.\n\n> ## Quoted\n\n- # Listed\n\nD.\n\n### Next\n\nE.\n\n## Last\n\nF.\n";
+        let blocks = parse_markdown(md);
+        let at = |text: &str| blocks.iter().position(|b| b.text == text).expect(text);
+        let ranges: Vec<_> = extract_section_ranges(&blocks)
+            .iter()
+            .map(|s| (s.heading_index, s.level, s.end_excl))
+            .collect();
+        assert_eq!(
+            ranges,
+            [
+                (at("Two"), 2, at("Last")),
+                (at("Three"), 3, at("Next")),
+                (at("Next"), 3, at("Last")),
+                (at("Last"), 2, blocks.len()),
+            ],
+            "only H2 and H3 fold, and only a peer or a parent ends them"
+        );
+        assert_eq!(blocks[at("Five")].heading_level(), Some(5));
     }
 
     #[test]

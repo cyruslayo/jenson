@@ -486,8 +486,9 @@ pub fn approximate_underline(range: Range<usize>) -> TextDecoration {
 }
 
 impl ReaderShell {
+    /// What highlights anchor in: every block's text, with `""` for tables and rules.
     pub fn block_texts(&self) -> Vec<&str> {
-        self.blocks.iter().map(|b| b.text.as_str()).collect()
+        self.blocks.iter().map(Block::anchor_text).collect()
     }
 
     /// The selection as trimmed authored ranges, in document order.

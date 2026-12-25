@@ -388,6 +388,7 @@ dependencies = [
  "read-wear",
  "reader-pipeline",
  "rune",
+ "rune-markdown",
  "span-anchor",
  "vault-store",
 ]
@@ -661,6 +662,11 @@ source = "git+https://github.com/anomalyco/rune?rev=c0dd5bae36d5f76eb437ba91a6dd
 [[package]]
 name = "rune-layout"
 version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=c0dd5bae36d5f76eb437ba91a6dd8d1763adcf47#c0dd5bae36d5f76eb437ba91a6dd8d1763adcf47"
+
+[[package]]
+name = "rune-markdown"
+version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=c0dd5bae36d5f76eb437ba91a6dd8d1763adcf47#c0dd5bae36d5f76eb437ba91a6dd8d1763adcf47"
 
 [[package]]

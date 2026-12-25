@@ -13,6 +13,8 @@ pub mod gloss;
 pub mod highlight;
 pub mod markdown;
 pub mod metrics;
+#[cfg(test)]
+mod parity;
 pub mod reload;
 pub mod wear;
 
@@ -528,7 +530,8 @@ pub fn block_margins(kind: &BlockKind) -> (f32, f32) {
         BlockKind::Paragraph => (0.0, 14.0),
         BlockKind::Quote => (28.0, 28.0),
         BlockKind::ListItem { .. } => (0.0, 6.0),
-        BlockKind::Code => (0.0, 14.0),
+        BlockKind::Code | BlockKind::Source | BlockKind::Table(_) => (0.0, 14.0),
+        BlockKind::Rule => (28.0, 28.0),
     }
 }
 
@@ -896,7 +899,7 @@ impl ReaderShell {
         }
         let body_source = gloss::strip_footnote_definition_lines(source);
         let blocks = parse_markdown(&body_source);
-        if blocks.is_empty() {
+        if blocks.iter().all(|b| b.text.trim().is_empty()) {
             return Self::with_error(LoadError {
                 kind: LoadErrorKind::Empty,
                 path: name.to_string(),
@@ -915,7 +918,7 @@ impl ReaderShell {
             .find_map(|block| (block.heading_level() == Some(1)).then(|| block.label.clone()))
             .filter(|t| !t.trim().is_empty())
             .unwrap_or_else(|| Self::fallback_title(name));
-        let leading_h1 = matches!(blocks.first().map(|b| &b.kind), Some(BlockKind::Heading(1)));
+        let leading_h1 = blocks.first().and_then(Block::heading_level) == Some(1);
         let pipeline = PipelineState::new(blocks.len(), wear::wear_config());
         let wear = WearUi::new(&blocks, &gloss_doc);
         let sections = fold::extract_section_ranges(&blocks);
@@ -2142,7 +2145,8 @@ fn render_block(
                 .label(block.label.clone())
                 .child(text_el)
         }
-        BlockKind::Code => base
+        BlockKind::Rule => base.h(1.0).role("separator"),
+        BlockKind::Code | BlockKind::Source | BlockKind::Table(_) => base
             .padding(14.0)
             .radius(6.0)
             .fill(code_bg())
@@ -3195,8 +3199,7 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
                     };
                     let is_h1 = idx == 0 && shell.leading_h1;
                     let cue_sig = block_cue_signature(shell, idx);
-                    let collapsible = matches!(block.kind, BlockKind::Heading(2 | 3))
-                        && fold::section_for_heading(&shell.sections, idx).is_some();
+                    let collapsible = fold::section_for_heading(&shell.sections, idx).is_some();
                     let block_el = memo(
                         format!("reader:block:{idx}"),
                         (

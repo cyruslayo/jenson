@@ -71,8 +71,14 @@ pub fn score_blocks(blocks: &[Block], gloss_doc: &GlossDocument) -> Vec<Bps> {
             let has_cue = gloss_doc.cue_blocks.get(idx).is_some_and(|c| !c.is_empty());
             let follows_heading = idx > 0 && blocks[idx - 1].heading_level().is_some();
             let high = has_cue
+                || !block.quotes.is_empty()
                 || match block.kind {
-                    BlockKind::Heading(_) | BlockKind::Quote | BlockKind::Code => true,
+                    BlockKind::Heading(_)
+                    | BlockKind::Quote
+                    | BlockKind::Code
+                    | BlockKind::Source
+                    | BlockKind::Table(_)
+                    | BlockKind::Rule => true,
                     BlockKind::Paragraph => follows_heading,
                     BlockKind::ListItem { .. } => false,
                 };
@@ -339,6 +345,10 @@ impl ReaderShell {
     pub fn record_dwell(&mut self, engaged_ms: u64, step_ms: u64) {
         let focused = self.pipeline.wear_state().focused_block();
         for block_index in self.blocks_in_view() {
+            // There is nothing to read in a rule, so it never wears.
+            if self.blocks[block_index].kind == BlockKind::Rule {
+                continue;
+            }
             let ms = if focused == Some(block_index) {
                 engaged_ms.saturating_sub(step_ms)
             } else {
