@@ -1,0 +1,8 @@
+[
+  {"t":0.05,"type":"move","key":"reader:block:3"},
+  {"t":0.20,"type":"click","key":"reader:fold:toggle:3"},
+  {"t":0.70,"type":"key","name":"f","cmd":true,"ctrl":true},
+  {"t":0.90,"type":"type","text":"the software is"},
+  {"t":1.70,"type":"key","name":"Enter"},
+  {"t":2.80,"type":"key","name":"Escape"}
+]
