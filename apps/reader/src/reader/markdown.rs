@@ -1173,7 +1173,7 @@ $$
         assert_eq!(blocks[11].slug.as_deref(), Some("real-files-1"));
 
         assert_eq!(blocks[12].text, "gone and [Figure: A chart] and [Figure].");
-        assert_eq!(blocks[12].strikes, [0..4]);
+        assert_eq!(blocks[12].strikes, std::slice::from_ref(&(0..4)));
         assert_eq!((&blocks[13].kind, blocks[13].text.as_str()), (&BlockKind::Source, "$$\na_1 * b\n$$"));
         assert_eq!(blocks[14].kind, BlockKind::Source);
         assert_eq!(blocks[14].text, "<div align=\"center\">raw *html*</div>");

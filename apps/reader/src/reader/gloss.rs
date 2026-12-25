@@ -15,7 +15,7 @@ use rune_markdown::{CodeBlockKind, Event, Parser, Tag, TagEnd};
 use super::markdown::{
     Block, BlockKind, LinkRange, front_matter_len, normalize, options, parse_inline,
 };
-use super::metrics::{source_serif_italic, source_serif_regular};
+use super::metrics::source_serif_regular;
 
 /// Minimum viewport width for the wide margin lane.
 pub const MARGIN_MIN_WIDTH: f32 = 1120.0;
@@ -870,18 +870,9 @@ pub fn content_height_for(
     subpx_from_px(px)
 }
 
-/// Width used when measuring a cue child glyph (exact TTF advance + small shaping slack).
-pub fn cue_slot_width(display: &str, kind: CueKind, font_size: f32, italic: bool) -> f32 {
-    let m = if italic {
-        source_serif_italic()
-    } else {
-        source_serif_regular()
-    };
-    let size = match kind {
-        CueKind::Citation => 15.5,
-        CueKind::Term => font_size,
-    };
-    m.measure_px(display, size) + 0.6
+/// Width of the slot a cue sits in (exact TTF advance + small shaping slack).
+pub fn cue_slot_width(display: &str, size: f32, metrics: &super::metrics::FontMetrics) -> f32 {
+    metrics.measure_px(display, size) + 0.6
 }
 
 #[cfg(test)]

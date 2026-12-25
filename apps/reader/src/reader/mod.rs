@@ -11,11 +11,13 @@ pub mod focus;
 pub mod fold;
 pub mod gloss;
 pub mod highlight;
+pub mod links;
 pub mod markdown;
 pub mod metrics;
 #[cfg(test)]
 mod parity;
 pub mod reload;
+pub mod table;
 pub mod wear;
 
 use std::cell::Cell;
@@ -35,7 +37,7 @@ use reader_pipeline::{
 };
 use rune::{
     Anim, Color, Cursor, Cx, El, Family, InlineAlign, InlineBox, Key, KeyEvent, Link, LinkPaint,
-    Live, PointerEvent, ScrollPos, ScrollSpec, Span, SpanBox, Spring, TextCase, TextStyle, Tx, WakeKey,
+    Live, PointerEvent, ScrollPos, ScrollSpec, Span, SpanBox, Spring, TextCase, TextDecoration, TextStyle, Tx, WakeKey,
     WheelEvent, col,
     el, memo, rich, row, text,
 };
@@ -108,6 +110,16 @@ pub const HEADER_TRACKING_EM: f32 = 0.08;
 pub const HEADER_FONT_SIZE: f32 = 12.0;
 pub const LIST_MARKER_INDENT: f32 = 30.0;
 pub const LIST_MARKER_GAP: f32 = 6.0;
+/// Indent of one nested list level. It is as wide as the hanging marker, so a nested marker starts
+/// on the text axis of the item above it and never reaches the page margin.
+pub const LIST_STEP: f32 = LIST_MARKER_INDENT;
+/// Side of a task-list checkbox.
+const TASK_BOX: f32 = 14.0;
+/// Clear space between a quote's hairline and its text.
+const QUOTE_PAD: f32 = 26.5;
+/// Space between blocks of the same quote.
+const QUOTE_GAP: f32 = 14.0;
+const RULE_W: f32 = 120.0;
 
 /// Width reserved for the conditional `Esc · Close` top-bar action.
 pub const TOP_HINT_W: f32 = 76.0;
@@ -175,6 +187,14 @@ pub fn quote_ink() -> Color {
 }
 pub fn quote_accent() -> Color {
     Color::srgb(0xD6CFC2)
+}
+/// Thematic break.
+pub fn rule_color() -> Color {
+    Color::srgb(0xDCD6CA)
+}
+/// Outline of an open task checkbox.
+pub fn task_outline() -> Color {
+    Color::srgb(0xA9A194)
 }
 pub fn thumb_color() -> Color {
     Color::srgb(0xC8C3B8)
@@ -526,11 +546,14 @@ pub fn block_margins(kind: &BlockKind) -> (f32, f32) {
     match kind {
         BlockKind::Heading(1) => (42.0, 28.0),
         BlockKind::Heading(2) => (49.0, 14.0),
-        BlockKind::Heading(_) => (35.0, 10.0),
+        BlockKind::Heading(3) => (35.0, 10.0),
+        BlockKind::Heading(4) => (28.0, 8.0),
+        BlockKind::Heading(_) => (24.0, 6.0),
         BlockKind::Paragraph => (0.0, 14.0),
         BlockKind::Quote => (28.0, 28.0),
         BlockKind::ListItem { .. } => (0.0, 6.0),
-        BlockKind::Code | BlockKind::Source | BlockKind::Table(_) => (0.0, 14.0),
+        BlockKind::Code | BlockKind::Source => (0.0, 14.0),
+        BlockKind::Table(_) => (14.0, 24.0),
         BlockKind::Rule => (28.0, 28.0),
     }
 }
@@ -543,6 +566,7 @@ fn marker_advance_px(marker: &str) -> f32 {
         .map(|c| match c {
             '•' => 305.0,
             '.' => 301.0,
+            '–' => 500.0,
             '0'..='9' => 510.0,
             _ => 510.0,
         })
@@ -764,6 +788,10 @@ pub struct ReaderShell {
     pub generation: u64,
     pub pending_reload: Option<PendingReload>,
     pub status: Option<Status>,
+    /// Where the link under the pointer leads.
+    pub link_preview: Option<String>,
+    /// Block a followed anchor glides to, once the page has been drawn unfolded.
+    pub pending_jump: Option<links::Jump>,
     /// Instrumentation for the Layer 1 performance regression tests.
     pub perf: GlossPerf,
 }
@@ -785,14 +813,24 @@ fn block_margin_sequence(blocks: &[Block]) -> Vec<(f32, f32)> {
     let mut out = Vec::with_capacity(blocks.len());
     let mut prev_bottom = 0.0_f32;
     for (idx, block) in blocks.iter().enumerate() {
-        let (top, mut bottom) = block_margins(&block.kind);
-        if matches!(&block.kind, BlockKind::ListItem { .. })
-            && !matches!(
-                blocks.get(idx + 1).map(|next| &next.kind),
-                Some(BlockKind::ListItem { .. })
-            )
+        let next = blocks.get(idx + 1);
+        let (mut top, mut bottom) = if block.quotes.is_empty() {
+            inner_margins(block)
+        } else {
+            block_margins(&BlockKind::Quote)
+        };
+        if block.quotes.is_empty()
+            && matches!(&block.kind, BlockKind::ListItem { .. })
+            && !matches!(next.map(|next| &next.kind), Some(BlockKind::ListItem { .. }))
         {
             bottom = 14.0;
+        }
+        // Inside one quote the space between blocks is part of the quote; see `quote_lead`.
+        if idx > 0 && shared_quotes(&blocks[idx - 1], block) > 0 {
+            top = 0.0;
+        }
+        if next.is_some_and(|next| shared_quotes(block, next) > 0) {
+            bottom = 0.0;
         }
         let effective_top = if idx == 0 {
             top.max(TOP_BREATHING)
@@ -803,6 +841,43 @@ fn block_margin_sequence(blocks: &[Block]) -> Vec<(f32, f32)> {
         prev_bottom = bottom;
     }
     out
+}
+
+/// Margins of a block by its own kind. Headings inside quotes and lists open no section, so they
+/// keep close to what surrounds them.
+fn inner_margins(block: &Block) -> (f32, f32) {
+    match block.kind {
+        BlockKind::Heading(_) if block.nested => (14.0, 6.0),
+        BlockKind::Quote => (0.0, QUOTE_GAP),
+        ref kind => block_margins(kind),
+    }
+}
+
+/// How many quotes, from the outermost, two neighbouring blocks have in common.
+fn shared_quotes(a: &Block, b: &Block) -> usize {
+    a.quotes.iter().zip(&b.quotes).take_while(|(a, b)| a.id == b.id).count()
+}
+
+/// For a block that goes on with the quote above it: how many quotes it shares, and the space
+/// between the two. That space is padding inside the shared quotes, so their hairlines run
+/// through it unbroken.
+fn quote_lead(blocks: &[Block], idx: usize) -> (usize, f32) {
+    let Some((prev, block)) = idx.checked_sub(1).and_then(|p| blocks.get(p)).zip(blocks.get(idx)) else {
+        return (0, 0.0);
+    };
+    let shared = shared_quotes(prev, block);
+    if shared == 0 {
+        return (0, 0.0);
+    }
+    let is_item = |b: &Block| matches!(b.kind, BlockKind::ListItem { .. });
+    let gap = if is_item(prev) && is_item(block) && prev.quotes.len() == block.quotes.len() {
+        block_margins(&block.kind).1
+    } else {
+        inner_margins(prev).1.max(inner_margins(block).0).clamp(6.0, BASELINE)
+    };
+    // An item is followed by more than its own small margin once the list ends.
+    let gap = if is_item(prev) && !is_item(block) { gap.max(QUOTE_GAP) } else { gap };
+    (shared, gap)
 }
 
 /// Whether the uppercase running title should be shown for the current scroll state.
@@ -875,6 +950,8 @@ impl ReaderShell {
             generation: 0,
             pending_reload: None,
             status: None,
+            link_preview: None,
+            pending_jump: None,
             perf: GlossPerf::default(),
         }
     }
@@ -899,7 +976,7 @@ impl ReaderShell {
         }
         let body_source = gloss::strip_footnote_definition_lines(source);
         let blocks = parse_markdown(&body_source);
-        if blocks.iter().all(|b| b.text.trim().is_empty()) {
+        if blocks.iter().all(|b| b.kind == BlockKind::Rule) {
             return Self::with_error(LoadError {
                 kind: LoadErrorKind::Empty,
                 path: name.to_string(),
@@ -961,6 +1038,8 @@ impl ReaderShell {
             generation: 0,
             pending_reload: None,
             status: None,
+            link_preview: None,
+            pending_jump: None,
             perf: GlossPerf::default(),
         }
     }
@@ -1640,6 +1719,7 @@ pub fn poll(s: &mut ReaderState, t_sec: f64, tx: &mut Tx) -> bool {
         s.reader.publish_wear_geometry();
         changed = true;
     }
+    s.reader.finish_jump(tx);
     changed |= s.reader.poll_status(t_sec, tx);
     let view_width = s.reader.view_width.get();
     if view_width.is_finite()
@@ -1840,10 +1920,6 @@ fn card_body_font() -> TextStyle {
     serif_font(gloss::CARD_BODY_SIZE, 400.0, gloss::CARD_BODY_LH)
 }
 
-fn citation_cue_font() -> TextStyle {
-    serif_font(15.5, 400.0, CUE_LINE_H)
-}
-
 fn top_hint_font() -> TextStyle {
     TextStyle::new(11.5, 500.0)
         .family(Family::Named(HEADER_SANS_FAMILY))
@@ -1860,8 +1936,7 @@ fn document_cue_el(
     shell: &ReaderShell,
     block_idx: usize,
     cue: &Cue,
-    base_font: TextStyle,
-    base_color: Color,
+    style: CueTextStyle,
 ) -> El {
     let open = shell.gloss_is_open(cue.gloss_id);
     let accent = accent_ink();
@@ -1869,12 +1944,12 @@ fn document_cue_el(
         CueKind::Citation => {
             let color = if open { accent } else { cue_ink() };
             let underline = if open { Some(accent) } else { None };
-            (citation_cue_font(), color, underline)
+            (serif_font(style.citation, 400.0, style.line_h), color, underline)
         }
         CueKind::Term => {
-            let color = if open { accent } else { base_color };
+            let color = if open { accent } else { style.color };
             let underline = Some(if open { accent } else { term_cue_underline() });
-            (base_font, color, underline)
+            (style.font, color, underline)
         }
     };
     let display = cue.display.clone();
@@ -1901,6 +1976,15 @@ fn document_cue_el(
         .on_link(move |st: &mut ReaderState, _id: &str, tx: &mut Tx| {
             st.reader.toggle_cue(block_idx, gloss_id, tx);
         });
+    let struck = shell.blocks[block_idx]
+        .strikes
+        .iter()
+        .any(|r| r.start <= cue.start && cue.end <= r.end);
+    let cue_el = if struck {
+        cue_el.text_decoration(TextDecoration::strikethrough(0..len).color(links::strike_color()))
+    } else {
+        cue_el
+    };
     // The block's `TextHighlight` stops at this slot, so carry its wash across.
     let Some(state) = highlight::cue_state(shell, block_idx, cue) else {
         return cue_el;
@@ -1945,39 +2029,59 @@ fn nested_cue_el(shell: &ReaderShell, parent_id: GlossId, cue: &Cue) -> El {
         })
 }
 
+/// How inline cues are set among the text around them.
 #[derive(Clone, Copy)]
 struct CueTextStyle {
     font: TextStyle,
     color: Color,
     size: f32,
-    italic: bool,
+    /// Size of a bracketed citation, a little under the prose.
+    citation: f32,
+    line_h: f32,
+    metrics: &'static metrics::FontMetrics,
 }
 
-fn attach_cues_to_text(
+impl CueTextStyle {
+    fn prose(font: TextStyle, color: Color, italic: bool) -> Self {
+        Self {
+            font,
+            color,
+            size: font.size,
+            citation: 15.5,
+            line_h: CUE_LINE_H,
+            metrics: if italic { metrics::source_serif_italic() } else { metrics::source_serif_regular() },
+        }
+    }
+}
+
+/// Mounts the cues of `within`, a piece of the authored text drawn after `offset` bytes of list
+/// marker.
+fn attach_cues(
     shell: &ReaderShell,
     block_idx: usize,
     mut el: El,
+    within: std::ops::Range<usize>,
     offset: usize,
     style: CueTextStyle,
 ) -> El {
     let Some(cues) = shell.gloss_doc.cue_blocks.get(block_idx) else {
         return el;
     };
+    let cues: Vec<&Cue> =
+        cues.iter().filter(|c| within.start <= c.start && c.end <= within.end).collect();
     if cues.is_empty() {
         return el;
     }
-    let mut ranges = Vec::with_capacity(cues.len());
-    let mut children = Vec::with_capacity(cues.len());
+    let drawn = |at: usize| at - within.start + offset;
+    el = el.conceal(cues.iter().map(|c| drawn(c.start)..drawn(c.end)).collect::<Vec<_>>());
     for cue in cues {
-        ranges.push(offset + cue.start..offset + cue.end);
-        let child = document_cue_el(shell, block_idx, cue, style.font, style.color);
-        children.push((offset + cue.start, cue, child));
-    }
-    el = el.conceal(ranges);
-    for (at, cue, child) in children {
-        let width = gloss::cue_slot_width(&cue.display, cue.kind, style.size, style.italic);
-        let slot = InlineBox::new(width, CUE_LINE_H).align(InlineAlign::TextCenter);
-        el = el.inline(at, slot, child);
+        let size = match cue.kind {
+            CueKind::Citation => style.citation,
+            CueKind::Term => style.size,
+        };
+        let width = gloss::cue_slot_width(&cue.display, size, style.metrics);
+        let slot = InlineBox::new(width, style.line_h).align(InlineAlign::TextCenter);
+        el = el.inline(drawn(cue.start), slot, document_cue_el(shell, block_idx, cue, style));
     }
     el
 }
@@ -1988,7 +2092,6 @@ fn inline_element(
     block: &Block,
     font: TextStyle,
     color: Color,
-    base_size: f32,
     italic: bool,
 ) -> El {
     let el = if block.spans.is_empty() {
@@ -2003,24 +2106,27 @@ fn inline_element(
         .wrap_anywhere()
         .w_full();
     let el = highlight::decorate_text(shell, idx, block, el, highlight::serif_line_pad(font));
-    attach_cues_to_text(
-        shell,
-        idx,
-        el,
-        0,
-        CueTextStyle {
-            font,
-            color,
-            size: base_size,
-            italic,
-        },
-    )
+    let whole = 0..block.text.len();
+    let el = links::attach_block_links(idx, block, whole.clone(), 0, el);
+    attach_cues(shell, idx, el, whole, 0, CueTextStyle::prose(font, color, italic))
+}
+
+fn quote_font() -> TextStyle {
+    serif_font(17.0, 400.0, 28.0).italic()
+}
+
+/// The hairline of one quote level around `el`.
+fn quoted(el: El) -> El {
+    el.pl(QUOTE_PAD)
+        .border_sides([0.0, 0.0, 0.0, 1.5], quote_accent())
+        .border_layout()
 }
 
 fn render_block(
     shell: &ReaderShell,
     idx: usize,
     block: &Block,
+    column_w: f32,
     margin_top: f32,
     margin_bottom: f32,
 ) -> El {
@@ -2030,71 +2136,87 @@ fn render_block(
         .w_full()
         .mt(margin_top)
         .mb(margin_bottom);
+    let (shared, lead) = quote_lead(&shell.blocks, idx);
+    let steps = |n: u8| f32::from(n) * LIST_STEP;
+    let nesting: f32 = block.quotes.iter().map(|q| steps(q.indent) + QUOTE_PAD).sum();
+    let room = column_w - nesting - steps(block.indent);
+    let plain_quote = block.indent == 0 && matches!(block.quotes[..], [q] if q.indent == 0);
+    if block.quotes.is_empty() && block.indent == 0 {
+        return render_block_face(shell, idx, block, room, base);
+    }
+    if plain_quote && shared == 0 {
+        return render_block_face(shell, idx, block, room, quoted(base));
+    }
+    let mut el = render_block_face(shell, idx, block, room, col().w_full());
+    if block.indent > 0 {
+        el = col().w_full().pl(steps(block.indent)).child(el);
+    }
+    for (depth, quote) in block.quotes.iter().enumerate().rev() {
+        let pad = if depth + 1 == shared { lead } else { 0.0 };
+        el = quoted(col().w_full().pt(pad)).child(el);
+        if quote.indent > 0 {
+            el = col().w_full().pl(steps(quote.indent)).child(el);
+        }
+    }
+    base.child(el)
+}
+
+/// Read-only checkbox in the place of a list marker.
+fn task_checkbox(idx: usize, checked: bool) -> El {
+    let mark = el()
+        .key(format!("reader:task:{idx}"))
+        .absolute(-LIST_MARKER_GAP - TASK_BOX, (BASELINE - TASK_BOX) * 0.5)
+        .w(TASK_BOX)
+        .h(TASK_BOX)
+        .radius(3.0)
+        .border(1.0, if checked { accent_ink() } else { task_outline() })
+        .role("img")
+        .label(if checked { "Done" } else { "Not done" });
+    if !checked {
+        return mark;
+    }
+    // Drawn, because no reading face has a check mark.
+    let strokes = rune::Shape::new().stroke([[3.7, 7.4], [6.1, 9.8], [10.4, 4.6]], 1.6, accent_ink());
+    mark.child(rune::canvas(strokes).w(TASK_BOX).h(TASK_BOX))
+}
+
+/// The block itself, drawn into `base`; `room` is the width it may fill.
+fn render_block_face(shell: &ReaderShell, idx: usize, block: &Block, room: f32, base: El) -> El {
     match &block.kind {
-        BlockKind::Heading(1) => base
-            .role("heading")
-            .label(block.label.clone())
-            .child(inline_element(
-                shell,
-                idx,
-                block,
-                serif_font(30.0, 600.0, 38.0),
-                ink(),
-                30.0,
-                false,
-            )),
-        BlockKind::Heading(2) => base
-            .role("heading")
-            .label(block.label.clone())
-            .child(inline_element(
-                shell,
-                idx,
-                block,
-                serif_font(22.0, 500.0, 28.0),
-                ink(),
-                22.0,
-                false,
-            )),
-        BlockKind::Heading(_) => base
-            .role("heading")
-            .label(block.label.clone())
-            .child(inline_element(
-                shell,
-                idx,
-                block,
-                serif_font(18.0, 400.0, 28.0).italic(),
-                ink(),
-                18.0,
-                true,
-            )),
+        BlockKind::Heading(level) => {
+            let (font, color, italic) = match level {
+                1 => (serif_font(30.0, 600.0, 38.0), ink(), false),
+                2 => (serif_font(22.0, 500.0, 28.0), ink(), false),
+                3 => (serif_font(18.0, 400.0, 28.0).italic(), ink(), true),
+                4 => (serif_font(18.0, 600.0, 28.0).tracking(18.0 * 0.03), ink(), false),
+                5 => (serif_font(18.0, 400.0, 28.0).italic(), secondary_ink(), true),
+                _ => (serif_font(16.0, 400.0, 28.0).italic(), secondary_ink(), true),
+            };
+            let el = inline_element(shell, idx, block, font, color, italic);
+            let el = if *level == 4 { el.font_features([(*b"smcp", 1)]) } else { el };
+            base.role("heading").label(block.label.clone()).child(el)
+        }
         BlockKind::Paragraph => base
             .role("paragraph")
             .label(block.label.clone())
-            .child(inline_element(
-                shell,
-                idx,
-                block,
-                serif_font(18.0, 400.0, 28.0),
-                ink(),
-                18.0,
-                false,
-            )),
+            .child(inline_element(shell, idx, block, serif_font(18.0, 400.0, 28.0), ink(), false)),
         BlockKind::Quote => base
-            .pl(26.5)
-            .border_sides([0.0, 0.0, 0.0, 1.5], quote_accent())
-            .border_layout()
             .role("blockquote")
             .label(block.label.clone())
-            .child(inline_element(
-                shell,
-                idx,
-                block,
-                serif_font(17.0, 400.0, 28.0).italic(),
-                quote_ink(),
-                17.0,
-                true,
-            )),
+            .child(inline_element(shell, idx, block, quote_font(), quote_ink(), true)),
         BlockKind::ListItem { marker, .. } => {
+            let in_quote = !block.quotes.is_empty();
+            let (font, color) = if in_quote {
+                (quote_font(), quote_ink())
+            } else {
+                (serif_font(18.0, 400.0, 28.0), ink())
+            };
+            let base = base.role("listitem").label(block.label.clone());
+            if let Some(checked) = block.task {
+                return base
+                    .child(inline_element(shell, idx, block, font, color, in_quote))
+                    .child(task_checkbox(idx, checked));
+            }
             let marker_len = marker.len();
             let marker_w = marker_advance_px(marker);
             let lead = (LIST_MARKER_INDENT - LIST_MARKER_GAP - marker_w).max(0.0);
@@ -2113,10 +2235,9 @@ fn render_block(
             let marker_box = SpanBox::new()
                 .pad_x(lead, LIST_MARKER_GAP)
                 .pad_y(0.0, 0.0);
-            let list_font = serif_font(18.0, 400.0, 28.0);
             let text_el = rich(content.as_str(), spans)
-                .font(list_font)
-                .color(ink())
+                .font(font)
+                .color(color)
                 .wrap()
                 .wrap_anywhere()
                 .w_full()
@@ -2127,45 +2248,52 @@ fn render_block(
                 idx,
                 block,
                 text_el,
-                highlight::serif_line_pad(list_font),
+                highlight::serif_line_pad(font),
             );
-            let text_el = attach_cues_to_text(
-                shell,
-                idx,
-                text_el,
-                marker_len,
-                CueTextStyle {
-                    font: list_font,
-                    color: ink(),
-                    size: 18.0,
-                    italic: false,
-                },
-            );
-            base.role("listitem")
-                .label(block.label.clone())
-                .child(text_el)
+            let whole = 0..block.text.len();
+            let text_el = links::attach_block_links(idx, block, whole.clone(), marker_len, text_el);
+            let style = CueTextStyle::prose(font, color, in_quote);
+            base.child(attach_cues(shell, idx, text_el, whole, marker_len, style))
         }
-        BlockKind::Rule => base.h(1.0).role("separator"),
-        BlockKind::Code | BlockKind::Source | BlockKind::Table(_) => base
+        BlockKind::Table(table) => {
+            base.label(block.label.clone()).child(table::render_table(shell, idx, block, table, room))
+        }
+        BlockKind::Rule => base.items_center().child(
+            el().key(format!("reader:hr:{idx}"))
+                .w(RULE_W.min(room))
+                .h(1.0)
+                .fill(rule_color())
+                .role("separator"),
+        ),
+        BlockKind::Code => base
             .padding(14.0)
             .radius(6.0)
             .fill(code_bg())
             .border(1.0, code_border())
             .role("code")
             .label(block.label.clone())
-            .child(highlight::decorate_text(
-                shell,
-                idx,
-                block,
-                text(block.text.as_str())
-                    .font(TextStyle::new(14.5, 400.0).mono().lh(22.0))
-                    .color(ink())
-                    .wrap()
-                    .wrap_anywhere()
-                    .w_full(),
-                highlight::line_pad(14.5, 22.0, highlight::MONO_EM_HEIGHT),
-            )),
+            .child(source_text(shell, idx, block, 14.5, 22.0, ink())),
+        // Never boxed like code: it is the page's own text that could not be set.
+        BlockKind::Source => base
+            .role("code")
+            .label(block.label.clone())
+            .child(source_text(shell, idx, block, 13.5, 21.0, secondary_ink())),
     }
+}
+
+fn source_text(shell: &ReaderShell, idx: usize, block: &Block, size: f32, line_h: f32, color: Color) -> El {
+    highlight::decorate_text(
+        shell,
+        idx,
+        block,
+        text(block.text.as_str())
+            .font(TextStyle::new(size, 400.0).mono().lh(line_h))
+            .color(color)
+            .wrap()
+            .wrap_anywhere()
+            .w_full(),
+        highlight::line_pad(size, line_h, highlight::MONO_EM_HEIGHT),
+    )
 }
 
 fn render_card_body(shell: &ReaderShell, parent_id: GlossId, def: &GlossDef) -> El {
@@ -2180,6 +2308,7 @@ fn render_card_body(shell: &ReaderShell, parent_id: GlossId, def: &GlossDef) -> 
         .wrap()
         .wrap_anywhere()
         .w_full();
+    let el = links::attach_card_links(def, el);
     if def.nested_cues.is_empty() {
         return el;
     }
@@ -2192,12 +2321,7 @@ fn render_card_body(shell: &ReaderShell, parent_id: GlossId, def: &GlossDef) -> 
     }
     let mut el = el.conceal(ranges);
     for (at, cue, child) in children {
-        let width = gloss::cue_slot_width(
-            &cue.display,
-            CueKind::Citation,
-            14.5,
-            false,
-        );
+        let width = gloss::cue_slot_width(&cue.display, 15.5, metrics::source_serif_regular());
         let slot = InlineBox::new(width, gloss::CARD_BODY_LH)
             .align(InlineAlign::TextCenter);
         el = el.inline(at, slot, child);
@@ -3215,7 +3339,7 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
                                 .perf
                                 .block_builds
                                 .set(shell.perf.block_builds.get() + 1);
-                            let block_el = render_block(shell, idx, block, effective_top, block_mb);
+                            let block_el = render_block(shell, idx, block, column_w, effective_top, block_mb);
                             let block_el = match shell.wear.block_opacity.get(idx) {
                                 Some(ink) => block_el.live_opacity(ink),
                                 None => block_el,
@@ -3496,6 +3620,10 @@ pub fn view(s: &ReaderState, cx: &mut Cx<ReaderState>) -> El {
         .and_then(|action| render_selection_toolbar(action, &cx.selection_rects(), (win_w, win_h)))
     {
         Some(toolbar) => root.child(toolbar),
+        None => root,
+    };
+    let root = match &shell.link_preview {
+        Some(preview) => root.child(links::render_link_preview(preview, win_w)),
         None => root,
     };
     let elapsed_ns = view_started.elapsed().as_nanos() as u64;
@@ -6174,5 +6302,215 @@ mod tests {
         assert_eq!(status(&rt).as_deref(), Some("Reloaded · 1 not found"));
         let after = rect(&rt, &format!("reader:block:{}", first + 1))[1];
         assert!((before - after).abs() < 1.0, "{before} -> {after}");
+    }
+
+    const GFM_SHOWCASE: &str = include_str!("../../../../assets/gfm_showcase.md");
+
+    fn open_showcase(width: f32) -> Runtime<ReaderState> {
+        let mut rt = render_reader(ReaderShell::from_source(GFM_SHOWCASE, "gfm.md"), (width, 800.0));
+        settle(&mut rt, 4);
+        rt
+    }
+
+    fn hover_link(rt: &mut Runtime<ReaderState>, id: &str) {
+        let (x, y) = rt.find(id).unwrap_or_else(|| panic!("no link {id}"));
+        rt.pointer_move(x, y);
+        settle(rt, 2);
+    }
+
+    /// Every mounted block is where the pipeline says it is, at the height it was measured at.
+    fn assert_pipeline_matches_page(rt: &Runtime<ReaderState>) {
+        let shell = &rt.state.reader;
+        let layout = shell.pipeline.layout(&shell.gloss_blocks, &shell.current_pipeline_config());
+        for el in rt.elements() {
+            let Some(idx) = el.key.as_deref().and_then(|k| k.strip_prefix("reader:block:")) else {
+                continue;
+            };
+            let idx: usize = idx.parse().unwrap();
+            let top = shell.block_screen_top(&layout, idx) - shell.scroll_y + TOPBAR_H;
+            assert!((top - el.rect[1]).abs() < 1.5, "block {idx}: pipeline {top}, page {}", el.rect[1]);
+            assert!((shell.gloss_blocks[idx].height.to_f32_px() - el.rect[3]).abs() < 1.0, "block {idx}");
+        }
+    }
+
+    #[test]
+    fn ui_m6a_showcase_fits_every_width() {
+        for width in [1280.0, 760.0, 520.0] {
+            let rt = open_showcase(width);
+            let column = rect(&rt, "reader:column");
+            assert_pipeline_matches_page(&rt);
+            for el in rt.elements() {
+                assert!(!el.text_cut, "{width}: cut text {:?}", el.text);
+                let Some(key) = el.key.as_deref() else { continue };
+                if ["reader:block:", "reader:table:", "reader:cell:", "reader:hr:", "reader:task:"]
+                    .iter()
+                    .any(|p| key.starts_with(p))
+                {
+                    let (left, right) = (el.rect[0], el.rect[0] + el.rect[2]);
+                    assert!(left >= column[0] - wear::PATINA_CLEARANCE, "{width}: {key} meets the wear hairline");
+                    assert!(right <= column[0] + column[2] + 0.5, "{width}: {key} leaves the measure");
+                }
+            }
+            // Cells of one column share an edge, and rows never overlap.
+            let table = block_with(&rt, "Leading");
+            for r in 1..=4 {
+                for c in 0..4 {
+                    let head = rect(&rt, &format!("reader:cell:{table}:0:{c}"));
+                    let cell = rect(&rt, &format!("reader:cell:{table}:{r}:{c}"));
+                    let above = rect(&rt, &format!("reader:row:{table}:{}", r - 1));
+                    assert!((head[0] - cell[0]).abs() < 0.5 && (head[2] - cell[2]).abs() < 0.5);
+                    assert!(cell[1] >= above[1] + above[3] - 0.5);
+                }
+            }
+            let rule = rect(&rt, &format!("reader:hr:{}", rt.state.reader.blocks.iter().position(|b| b.kind == BlockKind::Rule).unwrap()));
+            assert!((rule[0] + rule[2] / 2.0 - column[0] - column[2] / 2.0).abs() < 1.0, "rule is centered");
+        }
+    }
+
+    #[test]
+    fn ui_m6a_anchor_unfolds_then_glides() {
+        let mut rt = open_showcase(1280.0);
+        let target = block_with(&rt, "Before printing");
+        let other = block_with(&rt, "Measurements");
+        for heading in [target, other] {
+            rt.update(|st, tx| st.reader.toggle_section_fold(heading, tx));
+            settle(&mut rt, 24);
+        }
+        assert_eq!(rt.state.reader.collapsed_ranges().len(), 2);
+        // `Runtime::click` runs to rest, so press by hand to see the way there.
+        let (x, y) = rt.find("reader:link:1:1").expect("link");
+        rt.pointer_move(x, y);
+        settle(&mut rt, 1);
+        rt.pointer_down(x, y);
+        settle(&mut rt, 1);
+        rt.pointer_up(x, y);
+        settle(&mut rt, 1);
+        assert_eq!(rt.state.reader.collapsed_ranges().len(), 1, "only the target's fold opens");
+        settle(&mut rt, 3);
+        let gliding = rect(&rt, &format!("reader:block:{target}"))[1];
+        settle(&mut rt, 90);
+        let landed = rect(&rt, &format!("reader:block:{target}"))[1];
+        assert!((landed - TOPBAR_H - BASELINE).abs() < 1.5, "heading lands under the top bar: {landed}");
+        assert!(gliding > landed + 4.0, "the page glides instead of jumping: {gliding}");
+        assert_pipeline_matches_page(&rt);
+
+        // A link also leads out of what Focus folded away.
+        let mut rt = open_showcase(1280.0);
+        mark(&mut rt, "Everything below");
+        letter(&mut rt, "f");
+        settle(&mut rt, 4);
+        rt.click("reader:link:1:0");
+        settle(&mut rt, 90);
+        let landed = rect(&rt, &format!("reader:block:{other}"))[1];
+        assert!((TOPBAR_H..400.0).contains(&landed), "{landed}");
+    }
+
+    #[test]
+    fn ui_m6a_links_preview_open_and_explain_themselves() {
+        let mut rt = open_showcase(1280.0);
+        assert!(!has(&rt, "reader:link:preview"), "quiet at rest");
+        hover_link(&mut rt, "reader:link:1:0");
+        let before = block_rects(&rt);
+        assert_eq!(topbar_label(&rt, "reader:link:preview").as_deref(), Some("§ Measurements"));
+        let builds = rt.state.reader.perf.block_builds.get();
+        let table = block_with(&rt, "Leading");
+        hover_link(&mut rt, &format!("reader:link:{table}:0"));
+        assert_eq!(topbar_label(&rt, "reader:link:preview").as_deref(), Some("https://example.com/type-scale"));
+        assert_eq!(rt.state.reader.perf.block_builds.get(), builds, "a preview rebuilds no block");
+        assert_eq!(block_rects(&rt), before, "a preview moves nothing");
+        let slip = rect(&rt, "reader:link:preview");
+        assert!(slip[0] + slip[2] <= 1280.0 - SCROLLBAR_W && slip[1] + slip[3] <= 800.0);
+        rt.click(&format!("reader:link:{table}:0"));
+        settle(&mut rt, 2);
+        assert_eq!(rt.take_url_requests().len(), 1, "a web link is handed to the system");
+        rt.pointer_move(1100.0, 400.0);
+        settle(&mut rt, 2);
+        assert!(!has(&rt, "reader:link:preview"));
+
+        let last = block_with(&rt, "companion notes");
+        bring_up(&mut rt, last);
+        let scroll = rt.state.reader.scroll_y;
+        rt.click(&format!("reader:link:{last}:2"));
+        settle(&mut rt, 2);
+        assert_eq!(status(&rt).as_deref(), Some("companion.md can't be opened from here yet"));
+        assert!(rt.take_url_requests().is_empty());
+        assert_eq!(rt.state.reader.scroll_y, scroll);
+
+        let mut rt = render_reader(
+            ReaderShell::from_source("[a](#nowhere) [b](javascript:x) [c](#top)\n\n[1] x\n", "x.md"),
+            (1280.0, 800.0),
+        );
+        settle(&mut rt, 4);
+        rt.click("reader:link:0:0");
+        settle(&mut rt, 2);
+        assert_eq!(status(&rt).as_deref(), Some("No section “nowhere”"));
+        rt.click("reader:link:0:1");
+        settle(&mut rt, 2);
+        assert_eq!(status(&rt).as_deref(), Some("This kind of link isn't opened"));
+        assert!(rt.take_url_requests().is_empty());
+    }
+
+    #[test]
+    fn ui_m6a_highlights_pass_over_tables() {
+        let paper = TempPaper::new("tables", "Before the table.\n\n| A | B |\n|---|---|\n| one | two |\n\n---\n\nAfter the table.\n");
+        let mut rt = paper.open(1280.0);
+        let (from, to) = (point_at(&rt, 0, 7), point_at(&rt, 3, 5));
+        drag(&mut rt, from, to);
+        letter(&mut rt, "h");
+        assert_eq!(highlighted(&rt), ["the table.", "After"], "the drag is kept on both sides");
+        // A drag inside the table marks nothing and breaks nothing.
+        let cell = rect(&rt, "reader:cell:1:1:0");
+        drag(&mut rt, (cell[0] + 2.0, cell[1] + 12.0), (cell[0] + 40.0, cell[1] + 12.0));
+        letter(&mut rt, "h");
+        assert_eq!(rt.state.reader.highlights.items.len(), 1);
+        // The marked words now only exist in a cell: they go missing instead of landing there.
+        paper.write("Intro.\n\n| A | B |\n|---|---|\n| the table. | After |\n");
+        letter(&mut rt, "r");
+        settle(&mut rt, 4);
+        assert!(highlighted(&rt).is_empty());
+        assert_eq!(status(&rt).as_deref(), Some("Reloaded · 1 not found"));
+    }
+
+    #[test]
+    fn ui_m6a_table_gloss_opens_beneath_the_table() {
+        let mut rt = open_showcase(760.0);
+        let table = block_with(&rt, "Leading");
+        rt.click(&format!("reader:cue:{table}:2"));
+        settle(&mut rt, 24);
+        let (grid, card) = (rect(&rt, &format!("reader:table:{table}")), rect(&rt, "reader:gloss:interline:2"));
+        let next = rect(&rt, &format!("reader:block:{}", table + 1));
+        assert!(card[1] >= grid[1] + grid[3] - 0.5 && card[1] + card[3] <= next[1] + 0.5);
+        assert_pipeline_matches_page(&rt);
+        press_escape(&mut rt);
+        settle(&mut rt, 24);
+        assert!(!has(&rt, "reader:gloss:interline:"));
+    }
+
+    #[test]
+    fn ui_m6a_quote_hairlines_run_unbroken() {
+        let rt = open_showcase(1280.0);
+        let shell = &rt.state.reader;
+        let quoted: Vec<usize> = (0..shell.blocks.len()).filter(|&i| !shell.blocks[i].quotes.is_empty()).collect();
+        assert_eq!(quoted.len(), 5);
+        for pair in quoted.windows(2) {
+            let (a, b) = (rect(&rt, &format!("reader:block:{}", pair[0])), rect(&rt, &format!("reader:block:{}", pair[1])));
+            assert!((a[1] + a[3] - b[1]).abs() < 0.5, "blocks {pair:?} of one quote touch");
+        }
+    }
+
+    #[test]
+    fn nested_content_draws_without_panicking() {
+        let deep = format!("{}deep\n\n{}x\n", "> ".repeat(12), (0..12).map(|n| format!("{}- a\n", "  ".repeat(n))).collect::<String>());
+        let mixed = "- > quoted in a list\n  >\n  > 1. item\n  >    | a | b |\n  >    |---|---|\n  >    | 1 | 2 |\n- # heading in a list\n- ```\n  code\n  ```\n-\n";
+        for source in [deep.as_str(), mixed, "---\n\n***\n\nx", "- [ ]\n- [x] \n"] {
+            for width in [1280.0, 520.0] {
+                let mut rt = render_reader(ReaderShell::from_source(source, "x.md"), (width, 800.0));
+                settle(&mut rt, 4);
+                assert!(rt.state.reader.error.is_none(), "{source:?}");
+                assert!(!rt.elements().iter().any(|e| e.text_cut), "{source:?}");
+                assert_pipeline_matches_page(&rt);
+            }
+        }
+        assert!(ReaderShell::from_source("---\n", "x.md").error.is_some(), "a rule alone is nothing to read");
     }
 }

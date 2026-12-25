@@ -11,6 +11,10 @@ const SOURCE_SERIF_REGULAR: &[u8] =
     include_bytes!("../../assets/fonts/SourceSerif4-Regular.ttf");
 const SOURCE_SERIF_ITALIC: &[u8] =
     include_bytes!("../../assets/fonts/SourceSerif4-Italic.ttf");
+const SOURCE_SERIF_SEMIBOLD: &[u8] =
+    include_bytes!("../../assets/fonts/SourceSerif4-SemiBold.ttf");
+const SOURCE_CODE_REGULAR: &[u8] =
+    include_bytes!("../../assets/fonts/SourceCodePro-Regular.ttf");
 const PLEX_SANS_MEDIUM: &[u8] =
     include_bytes!("../../assets/fonts/IBMPlexSans-Medium.ttf");
 
@@ -229,6 +233,22 @@ pub fn source_serif_italic() -> &'static FontMetrics {
     METRICS.get_or_init(|| {
         FontMetrics::parse(SOURCE_SERIF_ITALIC)
             .expect("bundled Source Serif 4 Italic must contain hmtx/cmap format 4")
+    })
+}
+
+pub fn source_serif_semibold() -> &'static FontMetrics {
+    static METRICS: OnceLock<FontMetrics> = OnceLock::new();
+    METRICS.get_or_init(|| {
+        FontMetrics::parse(SOURCE_SERIF_SEMIBOLD)
+            .expect("bundled Source Serif 4 SemiBold must contain hmtx/cmap format 4")
+    })
+}
+
+pub fn source_code_regular() -> &'static FontMetrics {
+    static METRICS: OnceLock<FontMetrics> = OnceLock::new();
+    METRICS.get_or_init(|| {
+        FontMetrics::parse(SOURCE_CODE_REGULAR)
+            .expect("bundled Source Code Pro Regular must contain hmtx/cmap format 4")
     })
 }
 

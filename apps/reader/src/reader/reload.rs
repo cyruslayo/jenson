@@ -62,7 +62,7 @@ pub fn match_in_order<K: Hash + Eq>(
 }
 
 impl ReaderShell {
-    fn set_status(&mut self, text: String, tx: &mut Tx) {
+    pub fn set_status(&mut self, text: String, tx: &mut Tx) {
         self.status = Some(Status { text, until: None });
         tx.wake_after(Duration::ZERO);
     }
@@ -113,7 +113,10 @@ impl ReaderShell {
     fn adopt(&mut self, mut next: Self, tx: &mut Tx) {
         let place = self.reading_place(&next);
         let folds = self.matching_sections(&next);
-        let same_text = match_in_order(self.block_texts(), next.block_texts());
+        let whole_texts = |shell: &Self| -> Vec<String> {
+            shell.blocks.iter().map(|b| b.text.clone()).collect()
+        };
+        let same_text = match_in_order(whole_texts(self), whole_texts(&next));
 
         next.source_path = self.source_path.take();
         next.generation = self.generation.wrapping_add(1);
@@ -144,7 +147,7 @@ impl ReaderShell {
         if self.gloss_blocks.len() != self.blocks.len() || self.scroll_y <= 0.0 {
             return None;
         }
-        let idx = self.first_on_screen(|_| true).ok()?;
+        let idx = self.first_on_screen(|idx| !self.blocks[idx].anchor_text().trim().is_empty()).ok()?;
         let layout = self
             .pipeline
             .layout(&self.gloss_blocks, &self.current_pipeline_config());
